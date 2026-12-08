@@ -12,15 +12,12 @@ import ssl
 import time
 from typing import Any
 
+from homeassistant.components.network import async_get_ipv4_broadcast_addresses
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
 
-try:
-    from homeassistant.components.network import async_get_ipv4_broadcast_addresses
-except ImportError:  # pragma: no cover - defensive fallback
-    async_get_ipv4_broadcast_addresses = None  # type: ignore[assignment]
-
 from ...const import DOMAIN
+from ...helpers import diff_attributes
 from ..device import HaierDevice
 from ..event import EVENT_DEVICE_DATA_CHANGED, EVENT_DEVICE_ONLINE_CHANGED, fire_event
 from .codec import LocalDeviceCodec, find_local_codec
@@ -46,6 +43,15 @@ def _safe_int(val: Any, default: int | None) -> int | None:
         return int(val)
     except (TypeError, ValueError):
         return default
+
+
+def _consume_cooldown(tracker: dict[str, float], key: str, cooldown_s: float) -> bool:
+    now = _monotonic()
+    last = tracker.get(key)
+    if last is not None and now - last < cooldown_s:
+        return False
+    tracker[key] = now
+    return True
 
 
 @dataclass(slots=True)
@@ -114,6 +120,15 @@ class HaierLocalGateway:
             self._cache_dirty = False
             return self._key_cache
 
+    async def _save_cache_locked(self) -> None:
+        if not self._cache_dirty:
+            return
+        try:
+            await self._store.async_save(self._key_cache)
+            self._cache_dirty = False
+        except Exception as err:
+            _LOGGER.warning("Failed to save Haier local key cache: %s", err)
+
     async def _stage_entry(
         self,
         norm_did: str,
@@ -134,31 +149,17 @@ class HaierLocalGateway:
             if self._key_cache.get(norm_did) != record:
                 self._key_cache[norm_did] = record
                 self._cache_dirty = True
-            if not flush or not self._cache_dirty:
-                return
-            try:
-                await self._store.async_save(self._key_cache)
-                self._cache_dirty = False
-            except Exception as err:
-                _LOGGER.warning("Failed to save Haier local key cache: %s", err)
+            if flush:
+                await self._save_cache_locked()
 
     async def _flush_cache(self) -> None:
         async with self._store_lock:
-            if not self._cache_dirty:
-                return
-            try:
-                await self._store.async_save(self._key_cache)
-                self._cache_dirty = False
-            except Exception as err:
-                _LOGGER.warning("Failed to save Haier local key cache: %s", err)
+            await self._save_cache_locked()
 
     async def _broadcast_addrs(self) -> tuple[str, ...]:
-        if async_get_ipv4_broadcast_addresses is None:
-            return ("255.255.255.255",)
         try:
             addrs = await async_get_ipv4_broadcast_addresses(self._hass)
-            out = tuple(str(a) for a in sorted(addrs, key=str))
-            return out or ("255.255.255.255",)
+            return tuple(str(a) for a in sorted(addrs, key=str)) or ("255.255.255.255",)
         except Exception:
             return ("255.255.255.255",)
 
@@ -304,19 +305,9 @@ class HaierLocalGateway:
         entry = self._sessions.get(norm_did)
         if entry is None:
             return
-        prev = entry.last_published_attrs
-        if not prev:
-            entry.last_published_attrs = dict(attrs)
-            payload = attrs
-        else:
-            payload = {
-                k: v
-                for k, v in attrs.items()
-                if k not in prev or type(prev[k]) is not type(v) or prev[k] != v
-            }
-            if not payload:
-                return
-            prev.update(payload)
+        payload = diff_attributes(entry.last_published_attrs, attrs)
+        if not payload:
+            return
         fire_event(
             self._hass,
             EVENT_DEVICE_DATA_CHANGED,
@@ -347,15 +338,16 @@ class HaierLocalGateway:
             return
         entry.last_published_attrs.clear()
         domain_data = self._hass.data.get(DOMAIN)
-        cloud_gw = domain_data.get("cloud_gateway") if domain_data is not None else None
-        if cloud_gw is not None and hasattr(cloud_gw, "invalidate_device_cache"):
-            cloud_gw.invalidate_device_cache(entry.device_id)
-        cloud_up = bool(domain_data.get("gateway_connected")) if domain_data is not None else False
-        cloud_dev_online = (
-            domain_data.get("cloud_device_online", {}).get(entry.device_id)
-            if domain_data is not None
-            else None
-        )
+        if domain_data is not None:
+            cloud_gw = domain_data.get("cloud_gateway")
+            if cloud_gw is not None and hasattr(cloud_gw, "invalidate_device_cache"):
+                cloud_gw.invalidate_device_cache(entry.device_id)
+            cloud_up = bool(domain_data.get("gateway_connected"))
+            online_map = domain_data.get("cloud_device_online")
+            cloud_dev_online = online_map.get(entry.device_id) if online_map else None
+        else:
+            cloud_up = False
+            cloud_dev_online = None
         if not cloud_up or cloud_dev_online is False:
             entry.local_marked_offline = True
             fire_event(
@@ -373,13 +365,8 @@ class HaierLocalGateway:
         if self._stopped:
             return None
         entry = self._sessions.get(norm_did)
-        if entry is None:
+        if entry is None or not _consume_cooldown(self._last_rotation_at, norm_did, _KEY_ROTATION_COOLDOWN_S):
             return None
-        now = _monotonic()
-        last = self._last_rotation_at.get(norm_did)
-        if last is not None and now - last < _KEY_ROTATION_COOLDOWN_S:
-            return None
-        self._last_rotation_at[norm_did] = now
         token = self._token_provider()
         new_key, new_ver = await fetch_china_local_key(token, entry.device_id)
         await self._stage_entry(
@@ -418,13 +405,8 @@ class HaierLocalGateway:
         if self._stopped:
             return None
         entry = self._sessions.get(norm_did)
-        if entry is None:
+        if entry is None or not _consume_cooldown(self._last_rediscover_at, norm_did, _REDISCOVER_COOLDOWN_S):
             return None
-        now = _monotonic()
-        last = self._last_rediscover_at.get(norm_did)
-        if last is not None and now - last < _REDISCOVER_COOLDOWN_S:
-            return None
-        self._last_rediscover_at[norm_did] = now
         discovered = await self._run_coalesced_rediscovery()
         uinfo = discovered.get(norm_did)
         if uinfo is None or not uinfo.host:
@@ -523,13 +505,6 @@ class HaierLocalGateway:
                 return {k: v for k, v, _ in encoded[idx:]}
 
         return {}
-
-    async def async_try_send_command(self, device_id: str, attributes: dict[str, Any]) -> bool:
-        """Attempt to send *attributes* over LAN uSS v2; return ``False`` to fall back to cloud."""
-        if not isinstance(attributes, dict) or not attributes:
-            return False
-        remaining = await self.async_send_command_partial(device_id, attributes)
-        return len(remaining) == 0
 
     async def async_stop(self) -> None:
         """Stop all active uSS v2 sessions concurrently and release transient caches."""

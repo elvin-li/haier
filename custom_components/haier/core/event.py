@@ -11,7 +11,7 @@ EVENT_GATEWAY_DISCONNECTED = 'gateway_disconnected'
 
 
 def wrap_event(name: str) -> str:
-    return '{}_{}'.format(DOMAIN, name)
+    return f'{DOMAIN}_{name}'
 
 
 def fire_event(hass: HomeAssistant, event: str, data: dict) -> None:

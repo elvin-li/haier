@@ -11,8 +11,8 @@ from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers.device_registry import DeviceEntry
 from homeassistant.helpers.event import async_track_time_interval
 
-from .const import DOMAIN, SUPPORTED_PLATFORMS, FILTER_TYPE_EXCLUDE, FILTER_TYPE_INCLUDE, TOKEN_BUFFER_INTERVAL
-from .core.client import APP_SOURCE_OAUTH, HaierClient, HaierClientException, TokenInfo
+from .const import DOMAIN, SUPPORTED_PLATFORMS, FILTER_TYPE_EXCLUDE, TOKEN_BUFFER_INTERVAL
+from .core.client import APP_SOURCE_OAUTH, HaierClient, HaierClientException
 from .core.config import (
     AccountConfig,
     DeviceFilterConfig,
@@ -24,6 +24,7 @@ from .core.device_gateway import HaierDeviceGateway
 from .core.event import EVENT_DEVICE_CONTROL, listen_event
 from .core.local.gateway import HaierLocalGateway
 from .core.migration import CONFIG_ENTRY_MIGRATOR
+from .helpers import find_device_by_id
 from .services import async_setup_services, async_unload_services
 
 _LOGGER = logging.getLogger(__name__)
@@ -35,8 +36,25 @@ _OAUTH_REFRESH_GUARD_SECONDS = 300
 
 
 async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """迁移旧版配置。"""
+    """按版本迁移配置条目。"""
     return CONFIG_ENTRY_MIGRATOR.migrate(hass, entry)
+
+
+async def _async_cancel_task(task: asyncio.Task | None) -> bool:
+    if task is None:
+        return False
+    if not task.done():
+        task.cancel()
+    with contextlib.suppress(asyncio.CancelledError, TimeoutError):
+        await asyncio.wait_for(task, timeout=5.0)
+    return True
+
+
+def _save_token_info(cfg: AccountConfig, token_info) -> None:
+    cfg.token = token_info.token
+    cfg.refresh_token = token_info.refresh_token
+    cfg.expires_at = int(time.time()) + token_info.expires_in
+    cfg.save()
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
@@ -107,10 +125,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         async def _async_stop_local(_event: Event) -> None:
             domain_data = hass.data.get(DOMAIN)
             running_task = domain_data.get('local_gateway_task') if domain_data is not None else None
-            if running_task is not None and not running_task.done():
-                running_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, TimeoutError):
-                    await asyncio.wait_for(running_task, timeout=5.0)
+            await _async_cancel_task(running_task)
             await local_gateway.async_stop()
 
         entry.async_on_unload(
@@ -138,7 +153,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
             return False
         if not sent:
             _LOGGER.warning(
-                'Dropped control command for %s: both local and cloud gateways disconnected',
+                'Dropped control command for %s: cloud gateway disconnected and local unavailable/unhandled',
                 device_id,
             )
         return sent
@@ -163,22 +178,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
 
 async def _try_update_oauth_token(hass: HomeAssistant, entry: ConfigEntry, cfg: AccountConfig) -> bool:
     """
-    刷新网页授权（OAuth2）账户的token，刷新成功返回True
-    这类token由 ha.haier.net 的OAuth2端点签发，与 zj 网关不互通，
-    刷新必须回到签发端点，且clientId须与授权时一致（即 account.client_id）
-    :param hass:
-    :param entry:
-    :param cfg:
-    :return:
+    刷新网页授权（OAuth2）账户的 token，刷新成功返回 True。
+    ha.haier.net 签发的 token 须回到签发端点并用授权时的 clientId 刷新。
     """
     now = int(time.time())
     remaining = cfg.expires_at - now
 
-    # 剩余有效期大于缓冲窗口时不做无谓刷新
     if remaining > TOKEN_BUFFER_INTERVAL:
         return False
 
-    # 刚刷新过就不再刷，避免刷新结果的有效期过短时反复重载
     if now - _OAUTH_REFRESHED_AT.get(entry.entry_id, 0) < _OAUTH_REFRESH_GUARD_SECONDS:
         _LOGGER.debug('web-auth token refreshed recently, skip')
         return False
@@ -188,45 +196,30 @@ async def _try_update_oauth_token(hass: HomeAssistant, entry: ConfigEntry, cfg: 
     try:
         token_info = await client.oauth_refresh_token(cfg.refresh_token)
     except HaierClientException as err:
-        # 已过期且刷新失败：refresh_token 已失效，只能重新授权。
-        # 交给 HA 拉起 reauth 流程，否则条目会一直用死 token 空转。
         if remaining <= 0:
             raise ConfigEntryAuthFailed(
                 'web-auth token expired, re-authorization required'
             ) from err
 
-        # 只是提前续期没成功，现有token仍然可用，下一轮再试，不打断集成
         _LOGGER.warning('web-auth token refresh failed, keep current token: %s', err)
         return False
 
-    cfg.token = token_info.token
-    cfg.refresh_token = token_info.refresh_token
-    cfg.expires_at = int(time.time()) + token_info.expires_in
-    cfg.save()
+    _save_token_info(cfg, token_info)
     _OAUTH_REFRESHED_AT[entry.entry_id] = now
 
-    _LOGGER.info('web-auth token refreshed, expires_in={}'.format(token_info.expires_in))
+    _LOGGER.info('web-auth token refreshed, expires_in=%s', token_info.expires_in)
 
     return True
 
 
 async def token_updater(hass: HomeAssistant, entry: ConfigEntry):
-    """
-    token更新器
-    :param hass:
-    :param entry:
-    :return:
-    """
+    """创建并启动每小时运行一次的 token 刷新定时器。"""
     async def try_update_token():
-        """
-        尝试刷新token，刷新成功返回True，如refresh_token无效则会抛出异常
-        :return:
-        """
+        """检查当前 token 并在临近过期或失效时执行刷新。"""
         _LOGGER.debug("try update token...")
 
         cfg = AccountConfig(hass, entry)
 
-        # 网页授权账户的token归属 ha 网关，不能用 zj 的账号接口和刷新接口
         if cfg.app_source == APP_SOURCE_OAUTH:
             return await _try_update_oauth_token(hass, entry, cfg)
 
@@ -238,15 +231,12 @@ async def token_updater(hass: HomeAssistant, entry: ConfigEntry):
         except HaierClientException:
             token_valid = False
 
-        # token有效且里过期时间大于1天时不更新token
+        # token 有效且距离过期时间大于 1 天时不刷新
         if token_valid and cfg.expires_at - int(time.time()) > 86400:
             return False
 
         token_info = await client.refresh_token(cfg.refresh_token)
-        cfg.token = token_info.token
-        cfg.refresh_token = token_info.refresh_token
-        cfg.expires_at = int(time.time()) + token_info.expires_in
-        cfg.save()
+        _save_token_info(cfg, token_info)
 
         return True
 
@@ -287,22 +277,14 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry):
         if domain_data.get('cancel_control_listener'):
             domain_data['cancel_control_listener']()
 
-        # 停止局域网本地会话（先等待启动任务取消完成，再关闭活跃 TCP 会话）
-        local_task = domain_data.get('local_gateway_task')
-        if local_task is not None:
-            local_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, TimeoutError):
-                await asyncio.wait_for(local_task, timeout=5.0)
+        # 停止局域网本地会话（先取消启动任务，再关闭活跃 TCP 会话）
+        await _async_cancel_task(domain_data.get('local_gateway_task'))
         if domain_data.get('local_gateway'):
             await domain_data['local_gateway'].async_stop()
             _LOGGER.info('local gateway stopped')
 
-        # 断开网关并等待清理完成，避免重载时旧任务覆盖新条目的连接状态
-        gateway_task = domain_data.get('gateway_task')
-        if gateway_task is not None:
-            gateway_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, TimeoutError):
-                await asyncio.wait_for(gateway_task, timeout=5.0)
+        # 断开网关并等待清理完成，避免重载时竞态覆盖连接状态
+        if await _async_cancel_task(domain_data.get('gateway_task')):
             _LOGGER.info('gateway task cancelled')
     finally:
         async_unload_services(hass)
@@ -322,14 +304,11 @@ async def entry_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None
 async def async_remove_config_entry_device(hass: HomeAssistant, config: ConfigEntry, device: DeviceEntry) -> bool:
     device_id = list(device.identifiers)[0][1]
 
-    _LOGGER.info('Device [{}] removing...'.format(device_id))
+    _LOGGER.info('Device [%s] removing...', device_id)
 
-    for device in hass.data[DOMAIN]['devices']:
-        if device.id.lower() == device_id:
-            target_device = device
-            break
-    else:
-        _LOGGER.error('Device [{}] not found'.format(device_id))
+    target_device = find_device_by_id(hass.data[DOMAIN]['devices'], device_id, ignore_case=True)
+    if target_device is None:
+        _LOGGER.error('Device [%s] not found', device_id)
         return False
 
     cfg = DeviceFilterConfig(hass, config)
@@ -340,23 +319,40 @@ async def async_remove_config_entry_device(hass: HomeAssistant, config: ConfigEn
 
     cfg.save()
 
-    _LOGGER.info('Device [{}] removed'.format(device_id))
+    _LOGGER.info('Device [%s] removed', device_id)
 
     return True
 
+
 async def async_register_entity(hass: HomeAssistant, entry: ConfigEntry, async_add_entities, platform, setup) -> None:
+    device_filter = DeviceFilterConfig(hass, entry)
+    device_exclude = device_filter.filter_type == FILTER_TYPE_EXCLUDE
+    device_targets = set(device_filter.target_devices)
+
+    entity_filter = EntityFilterConfig(hass, entry)
     entities = []
     for device in hass.data[DOMAIN]['devices']:
-        if DeviceFilterConfig.is_skip(hass, entry, device.id):
+        dev_id = device.id
+        if (dev_id in device_targets) if device_exclude else (dev_id not in device_targets):
             continue
 
+        entity_exclude = entity_filter.get_filter_type(dev_id) == FILTER_TYPE_EXCLUDE
+        entity_targets = set(entity_filter.get_target_entities(dev_id))
         for attribute in device.attributes:
             if attribute.platform != platform:
                 continue
 
-            if EntityFilterConfig.is_skip(hass, entry, device.id, attribute.key):
+            if (attribute.key in entity_targets) if entity_exclude else (attribute.key not in entity_targets):
                 continue
 
             entities.append(setup(device, attribute))
 
     async_add_entities(entities)
+
+
+def make_platform_setup(platform, entity_factory):
+    """Build a standard Home Assistant ``async_setup_entry`` coroutine for a platform."""
+    async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities) -> None:
+        await async_register_entity(hass, entry, async_add_entities, platform, entity_factory)
+
+    return async_setup_entry

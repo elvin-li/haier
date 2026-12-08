@@ -1,23 +1,33 @@
-import logging
 from abc import abstractmethod, ABC
+from types import MappingProxyType
 from typing import List
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorStateClass
 from homeassistant.components.switch import SwitchDeviceClass
 from homeassistant.const import Platform, UnitOfTemperature, PERCENTAGE, UnitOfVolume, UnitOfEnergy, UnitOfTime
 
-from custom_components.haier.helpers import equals_ignore_case, contains_any_ignore_case
+_EMPTY_MAP = MappingProxyType({})
+_NUMBER_DATA_TYPES = frozenset(('integer', 'double'))
+_BOOL_STRINGS = frozenset(('true', 'false'))
+_CLIMATE_FEATURE_FIELDS = (
+    ('targetTemperature', 'operationMode', 'windSpeed'),
+    # 分区双风口空调
+    ('targetTemperature', 'operationMode', 'windSpeedL', 'windSpeedR'),
+)
+_CONTROL_ATTRS = frozenset(('washprog', 'partitionwashstatus', 'runningmode', 'drycycle'))
+_TEMP_SETTER_CANDIDATES = ('scourTargetTemp', 'targetTemperature', 'targetTemp')
 
-_LOGGER = logging.getLogger(__name__)
 
 class HaierAttribute:
 
-    def __init__(self, key: str, display_name: str, platform: Platform, options: dict = {}, ext: dict = {}):
+    __slots__ = ('_key', '_display_name', '_platform', '_options', '_ext')
+
+    def __init__(self, key: str, display_name: str, platform: Platform, options: dict | None = None, ext: dict | None = None):
         self._key = key
         self._display_name = display_name
         self._platform = platform
-        self._options = options
-        self._ext = ext
+        self._options = _EMPTY_MAP if options is None else options
+        self._ext = _EMPTY_MAP if ext is None else ext
 
     @property
     def key(self) -> str:
@@ -50,48 +60,71 @@ class HaierAttributeParser(ABC):
     def parse_global(self, attributes: List[dict]):
         pass
 
+
 class V1SpecAttributeParser(HaierAttributeParser, ABC):
 
+    @staticmethod
+    def _build_select_data(data_list: List[dict]) -> tuple[dict, list]:
+        value_comparison_table = {}
+        options = []
+        for item in data_list:
+            desc = item['desc']
+            data = item['data']
+            value_comparison_table[str(data)] = desc
+            value_comparison_table[str(desc)] = data
+            options.append(desc)
+        return value_comparison_table, options
+
+    @staticmethod
+    def _temp_options_from_step(data_step: dict) -> dict:
+        return {
+            'min_temp': float(data_step['minValue']),
+            'max_temp': float(data_step['maxValue']),
+            'target_temperature_step': float(data_step.get('step', 1)),
+        }
+
+    @staticmethod
+    def _find_attr_by_name(attributes: List[dict], name: str) -> dict:
+        for attr in attributes:
+            if attr['name'] == name:
+                return attr
+        raise RuntimeError(f'{name} attr not found')
+
     def parse_attribute(self, attribute: dict) -> HaierAttribute:
-        # 没有value的attribute后续无法正常使用，所以需要过滤掉
+        # 缺少 value 的属性无法驱动实体状态
         if 'value' not in attribute:
             return None
 
-        if not attribute['writable'] and attribute['readable']:
-            return self._parse_as_sensor(attribute)
+        if not attribute['writable']:
+            return self._parse_as_sensor(attribute) if attribute['readable'] else None
 
-        if attribute['writable'] and equals_ignore_case(attribute['valueRange']['type'], 'STEP') and contains_any_ignore_case(attribute['valueRange']['dataStep']['dataType'], ['Integer', 'Double']):
-            return self._parse_as_number(attribute)
+        value_range = attribute['valueRange']
+        vr_type = str(value_range.get('type', '')).lower()
+        if vr_type == 'step':
+            data_type = value_range['dataStep'].get('dataType')
+            if isinstance(data_type, str) and data_type.lower() in _NUMBER_DATA_TYPES:
+                return self._parse_as_number(attribute)
 
-        # One-way boolean commands (for example the refrigerator's forced
-        # sterilization actions) are represented by a one-item LIST.  They are
-        # not selects: the returned false value means "not currently firing"
-        # and is not one of the selectable options.  Expose them as buttons so
-        # HA never presents an invalid current option or a misleading toggle.
-        if attribute['writable'] and V1SpecAttributeParser._is_one_way_boolean_command(attribute):
-            return self._parse_as_button(attribute)
+        if vr_type == 'list':
+            # 单项布尔命令（如强制杀菌动作）使用 button，避免出现无效的 select 选项
+            data_list = value_range.get('dataList', ())
+            if len(data_list) == 1 and str(data_list[0].get('data')).lower() in _BOOL_STRINGS:
+                return self._parse_as_button(attribute)
 
-        # 一定要在select之前，不然会被select覆盖
-        if attribute['writable'] and V1SpecAttributeParser._is_binary_attribute(attribute):
-            return self._parse_as_switch(attribute)
+            # 在 select 判定前识别二元开关
+            if len(data_list) == 2 and V1SpecAttributeParser._is_binary_list(data_list):
+                return self._parse_as_switch(attribute)
 
-        if attribute['writable'] and equals_ignore_case(attribute['valueRange']['type'], 'LIST'):
             return self._parse_as_select(attribute)
 
         return None
 
     def parse_global(self, attributes: List[dict]):
-        all_attribute_keys = [attribute['name'] for attribute in attributes]
+        all_attribute_keys = {attribute['name'] for attribute in attributes}
 
-        # 空调特征字段
-        climate_feature_fields = [
-            ['targetTemperature', 'operationMode', 'windSpeed'],
-            # https://github.com/banto6/haier/issues/53 有空调分左右风区
-            ['targetTemperature', 'operationMode', 'windSpeedL', 'windSpeedR']
-        ]
         is_climate = False
-        for feature_fields in climate_feature_fields:
-            if len(list(set(feature_fields) - set(all_attribute_keys))) == 0:
+        for feature_fields in _CLIMATE_FEATURE_FIELDS:
+            if all(field in all_attribute_keys for field in feature_fields):
                 yield self._parse_as_climate(attributes, feature_fields)
                 is_climate = True
                 break
@@ -99,65 +132,69 @@ class V1SpecAttributeParser(HaierAttributeParser, ABC):
         # 燃气热水器
         if 'outWaterTemp' in all_attribute_keys and 'targetTemp' in all_attribute_keys and 'totalUseGasL' in all_attribute_keys:
             yield self._parse_as_gas_water_heater(attributes)
-        # 储水式电热水器
-        # 这类设备的 targetTemperature 是只读属性，实际通过可写的“洗浴温度”组命令
-        # scourTargetTemp 控温，heatingMode 提供半胆/整胆加热模式。
-        # 空调也带 targetTemperature，需要用 is_climate 排除。
-        elif not is_climate \
-                and 'targetTemperature' in all_attribute_keys \
-                and 'currentTemperature' in all_attribute_keys \
-                and 'heatingMode' in all_attribute_keys \
-                and self._find_temperature_setter(attributes) is not None:
-            yield self._parse_as_electric_water_heater(attributes)
+        # 储水式电热水器：targetTemperature 为只读，控温走可写的 scourTargetTemp；排除同样含 targetTemperature 的空调
+        elif (
+            not is_climate
+            and 'targetTemperature' in all_attribute_keys
+            and 'currentTemperature' in all_attribute_keys
+            and 'heatingMode' in all_attribute_keys
+            and (setter := self._find_temperature_setter(attributes)) is not None
+        ):
+            yield self._parse_as_electric_water_heater(attributes, setter=setter)
 
         # 窗帘
         if 'openDegree' in all_attribute_keys:
             yield self._parse_as_cover(attributes)
 
-        # 洗碗机/洗衣机：对只读LIST类型的洗涤模式属性，保留原Sensor作为状态读取，
-        # 同时额外生成Select实体用于在HA中切换模式
-        # 干衣机：drycycle(干燥程序)固件实际接受写入（含一键智烘），据此生成Select支持远程选程序
-        _control_attrs = {'washprog', 'partitionwashstatus', 'runningmode', 'drycycle'}
+        # 对 LIST 类型的指定模式属性额外生成 Select 实体用于切换模式
         for attr in attributes:
-            if attr['name'].lower() in _control_attrs \
-                    and equals_ignore_case(attr['valueRange']['type'], 'LIST'):
-                value_comparison_table = {}
-                for item in attr['valueRange']['dataList']:
-                    value_comparison_table[str(item['data'])] = item['desc']
-                    value_comparison_table[str(item['desc'])] = item['data']
+            if (
+                attr['name'].lower() in _CONTROL_ATTRS
+                and str(attr['valueRange'].get('type', '')).lower() == 'list'
+            ):
+                value_comparison_table, options = V1SpecAttributeParser._build_select_data(
+                    attr['valueRange']['dataList']
+                )
                 yield HaierAttribute(
                     attr['name'] + '_sel',
                     attr['desc'],
                     Platform.SELECT,
-                    {'options': [item['desc'] for item in attr['valueRange']['dataList']]},
-                    {'value_comparison_table': value_comparison_table, 'data_key': attr['name']}
+                    {'options': options},
+                    {'value_comparison_table': value_comparison_table, 'data_key': attr['name']},
                 )
 
+    @staticmethod
+    def _is_binary_list(data_list) -> bool:
+        d0 = data_list[0].get('data')
+        d1 = data_list[1].get('data')
+        return (
+            isinstance(d0, str) and d0.lower() in _BOOL_STRINGS
+            and isinstance(d1, str) and d1.lower() in _BOOL_STRINGS
+        )
 
     @staticmethod
     def _parse_as_sensor(attribute):
-        if V1SpecAttributeParser._is_binary_attribute(attribute):
+        value_range = attribute['valueRange']
+        vr_type = str(value_range.get('type', '')).lower()
+        data_list = value_range.get('dataList', ())
+        if vr_type == 'list' and len(data_list) == 2 and V1SpecAttributeParser._is_binary_list(data_list):
             return HaierAttribute(attribute['name'], attribute['desc'], Platform.BINARY_SENSOR)
 
         options = {}
         ext = {}
-        if equals_ignore_case(attribute['valueRange']['type'], 'LIST'):
-            value_comparison_table = {}
-            for item in attribute['valueRange']['dataList']:
-                value_comparison_table[str(item['data'])] = item['desc']
-
+        if vr_type == 'list':
+            value_comparison_table = {
+                str(item['data']): item['desc'] for item in data_list
+            }
             options['device_class'] = SensorDeviceClass.ENUM
             options['options'] = list(value_comparison_table.values())
             ext['value_comparison_table'] = value_comparison_table
-
-        if equals_ignore_case(attribute['valueRange']['type'], 'STEP'):
+        elif vr_type == 'step':
             state_class, device_class, unit = V1SpecAttributeParser._guess_state_class_device_class_and_unit(attribute)
             if device_class:
                 options['device_class'] = device_class
-
             if state_class:
                 options['state_class'] = state_class
-
             if unit:
                 options['native_unit_of_measurement'] = unit
 
@@ -180,28 +217,20 @@ class V1SpecAttributeParser(HaierAttributeParser, ABC):
 
     @staticmethod
     def _parse_as_select(attribute):
-        value_comparison_table = {}
-        for item in attribute['valueRange']['dataList']:
-            value_comparison_table[str(item['data'])] = item['desc']
-            value_comparison_table[str(item['desc'])] = item['data']
-
-        ext = {
-            'value_comparison_table': value_comparison_table
-        }
-
-        options = {
-            'options': [item['desc'] for item in attribute['valueRange']['dataList']]
-        }
-
-        return HaierAttribute(attribute['name'], attribute['desc'], Platform.SELECT, options, ext)
+        value_comparison_table, options = V1SpecAttributeParser._build_select_data(
+            attribute['valueRange']['dataList']
+        )
+        return HaierAttribute(
+            attribute['name'],
+            attribute['desc'],
+            Platform.SELECT,
+            {'options': options},
+            {'value_comparison_table': value_comparison_table},
+        )
 
     @staticmethod
     def _parse_as_switch(attribute):
-        options = {
-            'device_class': SwitchDeviceClass.SWITCH
-        }
-
-        return HaierAttribute(attribute['name'], attribute['desc'], Platform.SWITCH, options)
+        return HaierAttribute(attribute['name'], attribute['desc'], Platform.SWITCH, {'device_class': SwitchDeviceClass.SWITCH})
 
     @staticmethod
     def _parse_as_button(attribute):
@@ -214,90 +243,49 @@ class V1SpecAttributeParser(HaierAttributeParser, ABC):
         )
 
     @staticmethod
-    def _is_one_way_boolean_command(attribute):
-        value_range = attribute.get('valueRange', {})
-        data_list = value_range.get('dataList', [])
-        return (
-            equals_ignore_case(value_range.get('type'), 'LIST')
-            and len(data_list) == 1
-            and str(data_list[0].get('data')).lower() in ('true', 'false')
-        )
-
-    @staticmethod
-    def _parse_as_climate(attributes: List[dict], feature_fields: List[str]):
-        for attr in attributes:
-            if attr['name'] == 'targetTemperature':
-                target_temperature_attr = attr
-                break
-        else:
-            raise RuntimeError('targetTemperature attr not found')
-
-        options = {
-            'min_temp': float(target_temperature_attr['valueRange']['dataStep']['minValue']),
-            'max_temp': float(target_temperature_attr['valueRange']['dataStep']['maxValue']),
-            'target_temperature_step': float(target_temperature_attr['valueRange']['dataStep']['step'])
-        }
-
+    def _parse_as_climate(attributes: List[dict], feature_fields):
+        target_temperature_attr = V1SpecAttributeParser._find_attr_by_name(attributes, 'targetTemperature')
+        options = V1SpecAttributeParser._temp_options_from_step(target_temperature_attr['valueRange']['dataStep'])
         ext = {
             'customize': True,
-            # 是否存在多个风口
             'exist_multiple_vents': 'windSpeedL' in feature_fields
         }
-
         return HaierAttribute('climate', 'Climate', Platform.CLIMATE, options, ext)
 
     @staticmethod
     def _parse_as_gas_water_heater(attributes: List[dict]):
-        for attr in attributes:
-            if attr['name'] == 'targetTemp':
-                target_temperature_attr = attr
-                break
-        else:
-            raise RuntimeError('targetTemp attr not found')
-
-        data_step = target_temperature_attr['valueRange']['dataStep']
-        options = {
-            'min_temp': float(data_step['minValue']),
-            'max_temp': float(data_step['maxValue']),
-            'target_temperature_step': float(data_step['step'])
-        }
-
-        ext = {
-            'customize': True,
-        }
-
-        return HaierAttribute('gas_water_heater', 'GasWaterHeater', Platform.WATER_HEATER, options, ext)
+        target_temperature_attr = V1SpecAttributeParser._find_attr_by_name(attributes, 'targetTemp')
+        options = V1SpecAttributeParser._temp_options_from_step(target_temperature_attr['valueRange']['dataStep'])
+        return HaierAttribute('gas_water_heater', 'GasWaterHeater', Platform.WATER_HEATER, options, {'customize': True})
 
     @staticmethod
     def _find_temperature_setter(attributes: List[dict]):
-        """查找真正可写的温度控制属性。
-
-        燃气热水器为 targetTemp；储水式电热水器的 targetTemperature 只读
-        （其可写标记还可能随设备状态变化），控温实际使用可写组命令
-        scourTargetTemp（物模型描述为“洗浴温度”），因此优先选择它。
-        """
-        candidates = ('scourTargetTemp', 'targetTemperature', 'targetTemp')
-        for name in candidates:
-            for attr in attributes:
-                if attr['name'] == name \
-                        and attr.get('writable') \
-                        and equals_ignore_case(attr['valueRange']['type'], 'STEP'):
+        """查找真正可写的温度控制属性（电热水器优先选择 scourTargetTemp）。"""
+        matched = {}
+        for attr in attributes:
+            name = attr['name']
+            if (
+                name in _TEMP_SETTER_CANDIDATES
+                and name not in matched
+                and attr.get('writable')
+                and str(attr['valueRange'].get('type', '')).lower() == 'step'
+            ):
+                matched[name] = attr
+                if name == _TEMP_SETTER_CANDIDATES[0]:
                     return attr
-
+        for name in _TEMP_SETTER_CANDIDATES:
+            if name in matched:
+                return matched[name]
         return None
 
     @staticmethod
-    def _parse_as_electric_water_heater(attributes: List[dict]):
-        setter = V1SpecAttributeParser._find_temperature_setter(attributes)
+    def _parse_as_electric_water_heater(attributes: List[dict], setter: dict | None = None):
+        if setter is None:
+            setter = V1SpecAttributeParser._find_temperature_setter(attributes)
         if setter is None:
             raise RuntimeError('writable temperature attribute not found')
 
-        data_step = setter['valueRange']['dataStep']
-        options = {
-            'min_temp': float(data_step['minValue']),
-            'max_temp': float(data_step['maxValue']),
-            'target_temperature_step': float(data_step.get('step', 1))
-        }
+        options = V1SpecAttributeParser._temp_options_from_step(setter['valueRange']['dataStep'])
 
         heating_mode_value_by_option = {}
         for attr in attributes:
@@ -311,7 +299,6 @@ class V1SpecAttributeParser(HaierAttributeParser, ABC):
         heating_mode_option_by_value = {
             value: option for option, value in heating_mode_value_by_option.items()
         }
-        # 设备上报“未设置”时使用的兜底模式，优先整胆加热
         default_operation = '整胆加热' if '整胆加热' in heating_mode_value_by_option \
             else next(iter(heating_mode_value_by_option), None)
 
@@ -332,59 +319,43 @@ class V1SpecAttributeParser(HaierAttributeParser, ABC):
 
     @staticmethod
     def _parse_as_cover(attributes: List[dict]):
-        for attr in attributes:
-            if attr["name"] == "openDegree":
-                step = attr['valueRange']['dataStep']
+        open_degree_attr = V1SpecAttributeParser._find_attr_by_name(attributes, 'openDegree')
+        step = open_degree_attr['valueRange']['dataStep']
         options = {
             'native_min_value': float(step['minValue']),
             'native_max_value': float(step['maxValue']),
             'native_step': step['step']
         }
-        ext = {
-            'customize': True,
-        }
-        return HaierAttribute('cover', 'Cover', Platform.COVER, options,ext)
+        return HaierAttribute('cover', 'Cover', Platform.COVER, options, {'customize': True})
 
     @staticmethod
-    def _is_binary_attribute(attribute):
-        valueRange = attribute['valueRange']
-
-        return (equals_ignore_case(valueRange['type'], 'LIST')
-                and len(valueRange['dataList']) == 2
-                and contains_any_ignore_case(valueRange['dataList'][0]['data'], ['true', 'false'])
-                and contains_any_ignore_case(valueRange['dataList'][1]['data'], ['true', 'false']))
-
-    @staticmethod
-    def _guess_state_class_device_class_and_unit(attribute) -> (str, str, str):
-        """
-        猜测 state class, device class和unit
-        :return:
-        """
-
+    def _guess_state_class_device_class_and_unit(attribute) -> tuple[str | None, str | None, str | None]:
+        """根据属性描述推断 state_class、device_class 与单位。"""
+        desc = attribute['desc']
         state_class = None
 
-        if '累计' in attribute['desc']:
+        if '累计' in desc:
             state_class = SensorStateClass.TOTAL
-        
-        if '本次' in attribute['desc']:
+
+        if '本次' in desc:
             state_class = SensorStateClass.TOTAL_INCREASING
 
-        if '温度' in attribute['desc']:
+        if '温度' in desc:
             return state_class, SensorDeviceClass.TEMPERATURE, UnitOfTemperature.CELSIUS
 
-        if '湿度' in attribute['desc']:
+        if '湿度' in desc:
             return state_class, SensorDeviceClass.HUMIDITY, PERCENTAGE
 
-        if '用水量' in attribute['desc']:
+        if '用水量' in desc:
             return state_class, SensorDeviceClass.WATER, UnitOfVolume.LITERS
 
-        if '用气量' in attribute['desc']:
+        if '用气量' in desc:
             return state_class, SensorDeviceClass.GAS, UnitOfVolume.LITERS
 
-        if '用电量' in attribute['desc']:
+        if '用电量' in desc:
             return state_class, SensorDeviceClass.ENERGY, UnitOfEnergy.KILO_WATT_HOUR
 
-        if '时间' in attribute['desc'] or '时长' in attribute['desc']:
+        if '时间' in desc or '时长' in desc:
             return state_class, SensorDeviceClass.DURATION, UnitOfTime.MINUTES
 
         return state_class, None, None

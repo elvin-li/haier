@@ -24,7 +24,7 @@ if str(_REPO_ROOT) not in sys.path:
 from homeassistant import loader  # noqa: E402
 from homeassistant.config_entries import ConfigEntries, ConfigEntry  # noqa: E402
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform  # noqa: E402
-from homeassistant.core import HomeAssistant, ServiceCall, callback  # noqa: E402
+from homeassistant.core import HomeAssistant, callback  # noqa: E402
 from homeassistant.exceptions import HomeAssistantError  # noqa: E402
 
 import custom_components.haier as haier_init  # noqa: E402
@@ -38,7 +38,6 @@ from custom_components.haier.core.config import LocalControlConfig  # noqa: E402
 from custom_components.haier.core.device import HaierDevice  # noqa: E402
 from custom_components.haier.core.device_gateway import HaierDeviceGateway  # noqa: E402
 from custom_components.haier.core.event import (  # noqa: E402
-    EVENT_DEVICE_CONTROL,
     EVENT_DEVICE_DATA_CHANGED,
     EVENT_DEVICE_ONLINE_CHANGED,
     EVENT_GATEWAY_DISCONNECTED,
@@ -341,14 +340,21 @@ async def test_local_gateway_partial_fallback_cooldown_and_zombie_prevention(
     device = _make_device(dev_id)
 
     events: list[tuple[str, dict[str, Any]]] = []
-    unsub1 = hass.bus.async_listen(
-        f"{DOMAIN}_{EVENT_DEVICE_DATA_CHANGED}",
-        lambda e: events.append((e.event_type, dict(e.data))),
-    )
-    unsub2 = hass.bus.async_listen(
-        f"{DOMAIN}_{EVENT_DEVICE_ONLINE_CHANGED}",
-        lambda e: events.append((e.event_type, dict(e.data))),
-    )
+    offline_ev = asyncio.Event()
+
+    @callback
+    def _on_data(e: Any) -> None:
+        events.append((e.event_type, dict(e.data)))
+
+    @callback
+    def _on_online(e: Any) -> None:
+        data = dict(e.data)
+        events.append((e.event_type, data))
+        if data.get("online") is False:
+            offline_ev.set()
+
+    unsub1 = hass.bus.async_listen(f"{DOMAIN}_{EVENT_DEVICE_DATA_CHANGED}", _on_data)
+    unsub2 = hass.bus.async_listen(f"{DOMAIN}_{EVENT_DEVICE_ONLINE_CHANGED}", _on_online)
 
     try:
         hass.data[DOMAIN] = {"gateway_connected": True, "cloud_device_online": {dev_id: True}}
@@ -410,13 +416,8 @@ async def test_local_gateway_partial_fallback_cooldown_and_zombie_prevention(
             if not w.is_closing():
                 w.close()
         await server.wait_closed()
-        deadline = time.monotonic() + 2.0
-        while not any(
-            t.endswith(EVENT_DEVICE_ONLINE_CHANGED) and d["online"] is False
-            for t, d in events
-        ) and time.monotonic() < deadline:
-            await asyncio.sleep(0.02)
-            await hass.async_block_till_done()
+        await asyncio.wait_for(offline_ev.wait(), timeout=2.0)
+        await hass.async_block_till_done()
 
         offline_ev = [
             d
@@ -584,7 +585,7 @@ async def test_setup_unload_and_ha_stop_lifecycle(
 
             async def connect(self, _devs: list[HaierDevice]) -> None:
                 try:
-                    await asyncio.sleep(60)
+                    await asyncio.Event().wait()
                 except asyncio.CancelledError:
                     nonlocal gw_stopped
                     gw_stopped = True

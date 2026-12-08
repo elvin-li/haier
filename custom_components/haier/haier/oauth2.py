@@ -8,9 +8,7 @@
 
 from __future__ import annotations
 
-import json
 import logging
-import time
 from typing import Any
 from urllib.parse import urlencode
 
@@ -32,8 +30,6 @@ except ImportError:  # pragma: no cover - 依赖 HA 内部实现
 from ..const import (
     API_ENDPOINT_MAP,
     API_HOSTS_MAP,
-    APP_ID,
-    APP_VERSION,
     DOMAIN,
     OAUTH2_AUTH_URL,
     OAUTH2_CALLBACK_PATH,
@@ -41,7 +37,7 @@ from ..const import (
     OAUTH2_CLIENT_ID,
 )
 from .http_client import HaierAPIError
-from .utils import mask_token, validate_construct_token
+from .utils import build_ha_gateway_headers, mask_token, validate_construct_token
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -115,19 +111,10 @@ async def async_request_token(
     :return: 规范化后的 token 字典
     """
     url = f"https://{API_HOSTS_MAP[region]}{API_ENDPOINT_MAP[endpoint]}"
-    headers = {
-        "Connection": "keep-alive",
-        "Content-Type": "application/json;charset=utf-8",
-        "appId": APP_ID,
-        "appVersion": APP_VERSION,
-        "clientId": ag_client_id,
-        "Accept-Language": "zh",
-        "timestamp": str(int(time.time() * 1000)),
-        "User-Agent": "Apache-HttpClient/4.5.14 (Java/1.8.0_442)",
-    }
+    headers = build_ha_gateway_headers(ag_client_id, language="zh")
 
     session = async_get_clientsession(hass)
-    async with session.post(url, data=json.dumps(body), headers=headers) as resp:
+    async with session.post(url, json=body, headers=headers) as resp:
         # 先看 HTTP 状态，免得非 JSON 的错误页被 JSONDecodeError 盖掉真正的原因
         resp.raise_for_status()
         result = await resp.json()
@@ -202,11 +189,12 @@ class HaierOAuth2Implementation(config_entry_oauth2_flow.AbstractOAuth2Implement
             )
 
         # state 由 HA 签发，回调时会带回来校验，避免 CSRF
+        redirect_uri = self.redirect_uri
         state = _encode_jwt(
-            self.hass, {"flow_id": flow_id, "redirect_uri": self.redirect_uri}
+            self.hass, {"flow_id": flow_id, "redirect_uri": redirect_uri}
         )
         params = {
-            "redirect_uri": self.redirect_uri,
+            "redirect_uri": redirect_uri,
             "client_id": OAUTH2_CLIENT_ID,
             "response_type": "code",
             "state": state,

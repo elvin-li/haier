@@ -26,6 +26,20 @@ _GATEWAY_SALT = b"haier_sdk"
 _ZERO_IV = b"\x00" * 16
 _MAX_MQTT_BUF = 65536
 _U16_STRUCT = struct.Struct(">H")
+_GATEWAY_AUTH_BLOCK = (
+    _U16_STRUCT.pack(len(_GATEWAY_SALT))
+    + _GATEWAY_SALT
+    + b"\x00" * (-(2 + len(_GATEWAY_SALT)) % 16)
+)
+
+
+def _opt_int(val: object) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return int(val)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
 
 # Trust anchor for Haier's China uSDK MQTT gateway (gw.haier.net).
 _CHINA_GW_CA_PEM = """-----BEGIN CERTIFICATE-----
@@ -67,16 +81,10 @@ def _mqtt_encode_len(n: int) -> bytes:
 
 def derive_gateway_auth(username_body: str | None = None) -> tuple[str, str]:
     """Derive ``(username, password)`` for Haier's uSDK MQTT gateway CONNECT packet."""
-    body = (
-        username_body
-        if username_body is not None
-        else "".join(str(secrets.randbelow(10)) for _ in range(8))
-    )
-    block = len(_GATEWAY_SALT).to_bytes(2, "big") + _GATEWAY_SALT
-    block += b"\x00" * (-len(block) % 16)
+    body = username_body if username_body is not None else f"{secrets.randbelow(100_000_000):08d}"
     key = hashlib.md5(body.encode("ascii")).digest()
     enc = Cipher(algorithms.AES(key), modes.CBC(_ZERO_IV)).encryptor()
-    return "01" + body, (enc.update(block) + enc.finalize()).hex()
+    return "01" + body, (enc.update(_GATEWAY_AUTH_BLOCK) + enc.finalize()).hex()
 
 
 def localkey_request_payload(device_id: str, access_token: str, *, sn: str | int) -> str:
@@ -111,22 +119,15 @@ def parse_localkey_response(payload: bytes | str) -> tuple[str | None, int | Non
         return None, None, None
 
     key = inner.get("key") or inner.get("localkey")
-    vers_raw = inner.get("vers") if inner.get("vers") is not None else inner.get("localkey_vers")
-    err_raw = inner.get("errNo")
-    try:
-        vers = int(vers_raw) if vers_raw is not None else None
-    except (TypeError, ValueError):
-        vers = None
-    try:
-        err_no = int(err_raw) if err_raw is not None else None
-    except (TypeError, ValueError):
-        err_no = None
-    return (str(key) if key else None), vers, err_no
+    vers_raw = inner.get("vers")
+    if vers_raw is None:
+        vers_raw = inner.get("localkey_vers")
+    return (str(key) if key else None), _opt_int(vers_raw), _opt_int(inner.get("errNo"))
 
 
 def _china_gateway_ssl_context() -> ssl.SSLContext:
     ctx = ssl.create_default_context(cadata=_CHINA_GW_CA_PEM)
-    # Keep pinned CA verification while handling CN-only legacy certs via _verify_gateway_peer_hostname.
+    # Pin CA verification; _verify_gateway_peer_hostname checks SAN/CN after handshake.
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_REQUIRED
     ctx.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)
@@ -136,7 +137,7 @@ def _china_gateway_ssl_context() -> ssl.SSLContext:
 
 
 def _verify_gateway_peer_hostname(writer: asyncio.StreamWriter, expected_host: str) -> None:
-    """Verify gateway peer certificate SAN DNS/IP or legacy CN matches *expected_host*."""
+    """Verify gateway peer certificate SAN DNS/IP or subject CN matches *expected_host*."""
     ssl_obj = writer.get_extra_info("ssl_object")
     if ssl_obj is None:
         return

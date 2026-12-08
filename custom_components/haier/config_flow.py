@@ -8,7 +8,7 @@ from typing import Any
 import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.config_entries import ConfigEntry, ConfigFlowResult
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import callback
 from homeassistant.data_entry_flow import AbortFlow
 from homeassistant.helpers import config_entry_oauth2_flow
 from homeassistant.helpers.config_entry_oauth2_flow import (
@@ -43,6 +43,7 @@ from .haier.oauth2 import (
     is_registered_callback,
     supports_oauth2_login,
 )
+from .helpers import find_device_by_id
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -54,6 +55,16 @@ APP_SOURCE_OPTIONS = {
     APP_SOURCE_WXAPP: '微信小程序',
     APP_SOURCE_APP: 'App',
 }
+FILTER_TYPE_OPTIONS = {
+    FILTER_TYPE_EXCLUDE: 'Exclude',
+    FILTER_TYPE_INCLUDE: 'Include',
+}
+_PHONE_LOGIN_SCHEMA = vol.Schema(
+    {
+        vol.Required('phone'): str,
+        vol.Required('password'): str,
+    }
+)
 
 _HOSTNAME_RE = re.compile(
     r"^(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.?$"
@@ -96,6 +107,35 @@ class AuthenticationResult:
 class LoginFlowMixin:
     """复用登录方式菜单、表单和认证处理。"""
 
+    async def _async_authenticate(
+        self,
+        client_id: str,
+        app_source: str,
+        auth_call,
+        errors: dict[str, str],
+        description_placeholders: dict[str, str],
+    ) -> AuthenticationResult | None:
+        try:
+            client = HaierClient(self.hass, client_id, '', app_source)
+            token_info = await auth_call(client)
+            client = HaierClient(self.hass, client_id, token_info.token, app_source)
+            user_info = await client.get_user_info()
+            return AuthenticationResult(
+                account={
+                    'client_id': client_id,
+                    'token': token_info.token,
+                    'refresh_token': token_info.refresh_token,
+                    'expires_at': int(time.time()) + token_info.expires_in,
+                    'app_source': app_source,
+                },
+                mobile=user_info['mobile'],
+            )
+        except HaierClientException as e:
+            _LOGGER.warning(str(e))
+            errors['base'] = 'auth_error'
+            description_placeholders['reason'] = str(e)
+            return None
+
     async def _async_phone_login_form(
         self,
         step_id: str,
@@ -105,42 +145,21 @@ class LoginFlowMixin:
         description_placeholders: dict[str, str] = {}
 
         if user_input is not None:
-            try:
-                phone = user_input['phone']
-                client = HaierClient(self.hass, phone, '', APP_SOURCE_APP)
-                token_info = await client.phone_login(
-                    phone, user_input['password']
-                )
-                client = HaierClient(
-                    self.hass, phone, token_info.token, APP_SOURCE_APP
-                )
-                user_info = await client.get_user_info()
-
-                return AuthenticationResult(
-                    account={
-                        'client_id': phone,
-                        'token': token_info.token,
-                        'refresh_token': token_info.refresh_token,
-                        'expires_at': int(time.time()) + token_info.expires_in,
-                        'app_source': APP_SOURCE_APP,
-                    },
-                    mobile=user_info['mobile']
-                )
-            except HaierClientException as e:
-                _LOGGER.warning(str(e))
-                errors['base'] = 'auth_error'
-                description_placeholders['reason'] = str(e)
+            result = await self._async_authenticate(
+                user_input['phone'],
+                APP_SOURCE_APP,
+                lambda client: client.phone_login(user_input['phone'], user_input['password']),
+                errors,
+                description_placeholders,
+            )
+            if result is not None:
+                return result
 
         return self.async_show_form(
             step_id=step_id,
-            data_schema=vol.Schema(
-                {
-                    vol.Required('phone'): str,
-                    vol.Required('password'): str,
-                }
-            ),
+            data_schema=_PHONE_LOGIN_SCHEMA,
             errors=errors,
-            description_placeholders=description_placeholders
+            description_placeholders=description_placeholders,
         )
 
     async def _async_manual_login_form(
@@ -155,32 +174,15 @@ class LoginFlowMixin:
         description_placeholders: dict[str, str] = {}
 
         if user_input is not None:
-            try:
-                client_id = user_input[CLIENT_ID]
-                app_source = user_input[APP_SOURCE]
-                client = HaierClient(self.hass, client_id, '', app_source)
-                token_info = await client.refresh_token(
-                    user_input[REFRESH_TOKEN]
-                )
-                client = HaierClient(
-                    self.hass, client_id, token_info.token, app_source
-                )
-                user_info = await client.get_user_info()
-
-                return AuthenticationResult(
-                    account={
-                        'client_id': client_id,
-                        'token': token_info.token,
-                        'refresh_token': token_info.refresh_token,
-                        'expires_at': int(time.time()) + token_info.expires_in,
-                        'app_source': app_source,
-                    },
-                    mobile=user_info['mobile']
-                )
-            except HaierClientException as e:
-                _LOGGER.warning(str(e))
-                errors['base'] = 'auth_error'
-                description_placeholders['reason'] = str(e)
+            result = await self._async_authenticate(
+                user_input[CLIENT_ID],
+                user_input[APP_SOURCE],
+                lambda client: client.refresh_token(user_input[REFRESH_TOKEN]),
+                errors,
+                description_placeholders,
+            )
+            if result is not None:
+                return result
 
         client_id_field = (
             vol.Required(CLIENT_ID)
@@ -220,9 +222,7 @@ class HaierConfigFlow(
         self._region: str = DEFAULT_REGION
         self._language: str = DEFAULT_LANGUAGE
         self._ag_client_id: str = ""
-        self._token: dict[str, Any] = {}
-        self._auth_implementation: str = ""
-        # 重新认证时指向被修复的原条目，为 None 表示添加新账号
+        # 重新认证时指向被修复的条目，None 表示添加新账号
         self._reauth_entry: ConfigEntry | None = None
 
     @property
@@ -290,26 +290,24 @@ class HaierConfigFlow(
         token = data.get("token")
         if not isinstance(token, dict) or not token.get("access_token"):
             return self.async_abort(reason="get_access_token_error")
-        self._token = token
         auth_implementation = data.get("auth_implementation")
         if not isinstance(auth_implementation, str) or not auth_implementation:
             return self.async_abort(reason="auth_implementation_unset")
-        self._auth_implementation = auth_implementation
 
         try:
             account_info = await async_get_account_info(
                 self.hass,
                 self._region,
                 self._ag_client_id,
-                self._token["access_token"],
+                token["access_token"],
                 self._language,
             )
 
             account = {
                 "client_id": self._ag_client_id,
-                "token": self._token["access_token"],
-                "refresh_token": self._token["refresh_token"],
-                "expires_at": int(time.time()) + self._token["expires_in"],
+                "token": token["access_token"],
+                "refresh_token": token["refresh_token"],
+                "expires_at": int(time.time()) + token["expires_in"],
                 "app_source": APP_SOURCE_OAUTH,
             }
             # 网页授权只拿得到 userId，账号密码登录拿的是手机号，两者无法换算，
@@ -357,30 +355,20 @@ class HaierConfigFlow(
         )
         return await self.async_step_oauth()
 
-    async def async_step_manual(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        result = await self._async_manual_login_form('manual', user_input)
+    def _async_login_entry(self, result: ConfigFlowResult | AuthenticationResult) -> ConfigFlowResult:
         if not isinstance(result, AuthenticationResult):
             return result
-
         return self.async_create_entry(
-            title="Haier - {}".format(result.mobile),
-            data={
-                'account': result.account
-            }
+            title=f"Haier - {result.mobile}",
+            data={'account': result.account},
         )
+
+    async def async_step_manual(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        return self._async_login_entry(await self._async_manual_login_form('manual', user_input))
 
     async def async_step_phone_login(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        """手机号+密码登录"""
-        result = await self._async_phone_login_form('phone_login', user_input)
-        if not isinstance(result, AuthenticationResult):
-            return result
-
-        return self.async_create_entry(
-            title="Haier - {}".format(result.mobile),
-            data={
-                'account': result.account
-            }
-        )
+        """手机号+密码登录。"""
+        return self._async_login_entry(await self._async_phone_login_form('phone_login', user_input))
 
     @staticmethod
     @callback
@@ -390,14 +378,13 @@ class HaierConfigFlow(
 
 class OptionsFlowHandler(LoginFlowMixin, config_entries.OptionsFlow):
     def __init__(self, config_entry: config_entries.ConfigEntry) -> None:
-        self._config_entry = config_entry
+        pass
+
+    def _device_options(self) -> dict[str, str]:
+        return {item.id: item.name for item in self.hass.data[DOMAIN]['devices']}
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        """
-        功能菜单
-        :param user_input:
-        :return:
-        """
+        """功能菜单。"""
         return self.async_show_menu(
             step_id="init",
             menu_options=['account', 'device', 'entity_device_selector', 'local_control', 'preferences']
@@ -533,12 +520,8 @@ class OptionsFlowHandler(LoginFlowMixin, config_entries.OptionsFlow):
             )
         )
 
-    async def async_step_device(self,  user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        """
-        筛选设备
-        :param user_input:
-        :return:
-        """
+    async def async_step_device(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """筛选设备。"""
         cfg = DeviceFilterConfig(self.hass, self.config_entry)
 
         if user_input is not None:
@@ -548,36 +531,25 @@ class OptionsFlowHandler(LoginFlowMixin, config_entries.OptionsFlow):
 
             return self.async_create_entry(title='', data={})
 
-        devices = {}
-        for item in self.hass.data[DOMAIN]['devices']:
-            devices[item.id] = item.name
+        devices = self._device_options()
 
         return self.async_show_form(
             step_id="device",
             data_schema=vol.Schema(
                 {
-                    vol.Required('filter_type', default=cfg.filter_type): vol.In({
-                        FILTER_TYPE_EXCLUDE: 'Exclude',
-                        FILTER_TYPE_INCLUDE: 'Include',
-                    }),
+                    vol.Required('filter_type', default=cfg.filter_type): vol.In(FILTER_TYPE_OPTIONS),
                     vol.Optional('target_devices', default=cfg.target_devices): multi_select(devices)
                 }
             )
         )
 
-    async def async_step_entity_device_selector(self,  user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        """
-        筛选实体（设备选择）
-        :param user_input:
-        :return:
-        """
+    async def async_step_entity_device_selector(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """筛选实体（设备选择）。"""
         if user_input is not None:
             self.hass.data[DOMAIN]['entity_filter_target_device'] = user_input['target_device']
             return await self.async_step_entity_filter()
 
-        devices = {}
-        for item in self.hass.data[DOMAIN]['devices']:
-            devices[item.id] = item.name
+        devices = self._device_options()
 
         return self.async_show_form(
             step_id="entity_device_selector",
@@ -588,12 +560,8 @@ class OptionsFlowHandler(LoginFlowMixin, config_entries.OptionsFlow):
             )
         )
 
-    async def async_step_entity_filter(self,  user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        """
-        筛选实体
-        :param user_input:
-        :return:
-        """
+    async def async_step_entity_filter(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """筛选实体。"""
         cfg = EntityFilterConfig(self.hass, self.config_entry)
 
         if user_input is not None:
@@ -606,17 +574,11 @@ class OptionsFlowHandler(LoginFlowMixin, config_entries.OptionsFlow):
             return self.async_create_entry(title='', data={})
 
         target_device_id = self.hass.data[DOMAIN].pop('entity_filter_target_device', '')
-        for device in self.hass.data[DOMAIN]['devices']:
-            if device.id == target_device_id:
-                target_device = device
-                break
-        else:
-            raise ValueError('Device [{}] not found'.format(target_device_id))
+        target_device = find_device_by_id(self.hass.data[DOMAIN]['devices'], target_device_id)
+        if target_device is None:
+            raise ValueError(f'Device [{target_device_id}] not found')
 
-        entities = {}
-        for attribute in target_device.attributes:
-            entities[attribute.key] = attribute.display_name
-
+        entities = {attribute.key: attribute.display_name for attribute in target_device.attributes}
         filtered = [item for item in cfg.get_target_entities(target_device_id) if item in entities]
 
         return self.async_show_form(
@@ -624,10 +586,7 @@ class OptionsFlowHandler(LoginFlowMixin, config_entries.OptionsFlow):
             data_schema=vol.Schema(
                 {
                     vol.Required('device_id', default=target_device_id): str,
-                    vol.Required('filter_type', default=cfg.get_filter_type(target_device_id)): vol.In({
-                        FILTER_TYPE_EXCLUDE: 'Exclude',
-                        FILTER_TYPE_INCLUDE: 'Include',
-                    }),
+                    vol.Required('filter_type', default=cfg.get_filter_type(target_device_id)): vol.In(FILTER_TYPE_OPTIONS),
                     vol.Optional('target_entities', default=filtered): multi_select(
                         entities
                     )

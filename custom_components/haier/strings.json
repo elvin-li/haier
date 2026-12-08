@@ -103,9 +103,9 @@
             },
             "device": {
                 "title": "Device Filter",
-                "description": "过滤方式为Exclude时，设备列表中已勾选的设备将不会接入；过滤方式为Include时则只接入设备列表中已勾选的设备",
+                "description": "When set to Exclude, checked devices are omitted; when set to Include, only checked devices are added.",
                 "data": {
-                    "filter_method": "Filter method",
+                    "filter_type": "Filter method",
                     "target_devices": "Device List"
                 }
             },
@@ -118,10 +118,10 @@
             },
             "entity_filter": {
                 "title": "Entity Filter",
-                "description": "过滤方式为Exclude时，设备列表中已勾选的设备将不会接入；过滤方式为Include时则只接入设备列表中已勾选的设备",
+                "description": "When set to Exclude, checked entities are omitted; when set to Include, only checked entities are added.",
                 "data": {
-                    "device_id": "Target device（do not modify）",
-                    "filter_method": "Filter method",
+                    "device_id": "Target device (do not modify)",
+                    "filter_type": "Filter method",
                     "target_entities": "Entities"
                 }
             }

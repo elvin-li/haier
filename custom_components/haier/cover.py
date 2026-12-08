@@ -1,30 +1,22 @@
 import logging
 
-from homeassistant.components.cover import CoverEntity;
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.components.cover import CoverEntity
 from homeassistant.const import Platform
-from homeassistant.core import HomeAssistant
 
-from . import async_register_entity
-from .core.attribute import HaierAttribute
-from .core.device import HaierDevice
+from . import make_platform_setup
 from .entity import HaierAbstractEntity
 from .helpers import try_read_as_bool
 
 _LOGGER = logging.getLogger(__name__)
+_CMD_OPEN = {'onOffStatus': True}
+_CMD_CLOSE = {'onOffStatus': False}
+_CMD_STOP = {'pause': True}
 
-async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities) -> None:
-    await async_register_entity(
-        hass,
-        entry,
-        async_add_entities,
-        Platform.COVER,
-        lambda device, attribute: HaierCover(device, attribute)
-    )
+async_setup_entry = make_platform_setup(Platform.COVER, lambda device, attribute: HaierCover(device, attribute))
+
 
 class HaierCover(HaierAbstractEntity, CoverEntity):
-    def __init__(self, device: HaierDevice, attribute: HaierAttribute):
-        super().__init__(device, attribute)
+    _watched_keys = frozenset(('onOffStatus', 'openDegree'))
 
     def _update_value(self):
         self._attr_is_closed = try_read_as_bool(self._attributes_data['onOffStatus'])
@@ -32,23 +24,17 @@ class HaierCover(HaierAbstractEntity, CoverEntity):
 
     def open_cover(self, **kwargs) -> None:
         _LOGGER.debug("执行窗帘打开")
-        self._send_command({
-            'onOffStatus': True
-        })
+        self._send_command(_CMD_OPEN)
 
     def close_cover(self, **kwargs) -> None:
         _LOGGER.debug("执行窗帘关闭")
-        self._send_command({
-            'onOffStatus': False
-        })
+        self._send_command(_CMD_CLOSE)
 
     def stop_cover(self, **kwargs) -> None:
         _LOGGER.debug("执行窗帘暂停")
-        self._send_command({
-            'pause': True
-        })
+        self._send_command(_CMD_STOP)
 
-    def set_cover_position(self,position: int) -> None:
+    def set_cover_position(self, position: int) -> None:
         _LOGGER.debug("执行设置窗帘开合度")
         self._send_command({
             'openDegree': position

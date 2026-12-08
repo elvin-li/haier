@@ -170,7 +170,7 @@ def parse_udiscovery_reply(data: bytes, source_host: str = "") -> UDiscoveryInfo
         if end > len(data):
             break
         if kind == 0x01 and not dev_id and not tlv_dev_id:
-            tlv_dev_id = data[pos + 2 : end].split(b"\x00", 1)[0].decode("ascii", "replace").strip()
+            tlv_dev_id = _ascii_field(data, pos + 2, end)
         elif kind == 0x03 and cloud_state is None and length == 4:
             (cloud_state,) = _U32_STRUCT.unpack_from(data, pos + 2)
         pos = end
@@ -254,8 +254,6 @@ async def async_udiscovery_query(
             if done:
                 return fut.result()
         return None
-    except asyncio.CancelledError:
-        raise
     finally:
         transport.close()
 
@@ -271,10 +269,10 @@ async def async_udiscovery_discover(
 ) -> dict[str, UDiscoveryInfo]:
     """Discover Haier appliances via single-socket UDP 7083 broadcast and optional unicast hosts."""
     found: dict[str, UDiscoveryInfo] = {}
-    unique_hosts = list(dict.fromkeys(h.strip() for h in extra_hosts if h and h.strip()))
-    unique_bcasts = list(dict.fromkeys(b.strip() for b in broadcast_addrs if b and b.strip()))
-    if not unique_bcasts:
-        unique_bcasts = ["255.255.255.255"]
+    unique_hosts = list(dict.fromkeys(s for h in extra_hosts if h and (s := h.strip())))
+    unique_bcasts = list(dict.fromkeys(s for b in broadcast_addrs if b and (s := b.strip()))) or [
+        "255.255.255.255"
+    ]
     expected = (
         frozenset(normalize_device_id_str(d) for d in expected_device_ids if d)
         if expected_device_ids is not None
@@ -285,7 +283,7 @@ async def async_udiscovery_discover(
     resolved_unicast: list[str] = []
     if unique_hosts:
         resolved = await asyncio.gather(*(_resolve_ipv4(h, port) for h in unique_hosts))
-        resolved_unicast = [ip for ip in resolved if ip is not None]
+        resolved_unicast = list(dict.fromkeys(ip for ip in resolved if ip is not None))
 
     targets = list(dict.fromkeys([*unique_bcasts, *resolved_unicast]))
     loop = asyncio.get_running_loop()
@@ -304,7 +302,6 @@ async def async_udiscovery_discover(
             allow_bcast = False
             if not resolved_unicast:
                 return found
-            targets = list(dict.fromkeys(resolved_unicast))
             transport, _ = await loop.create_datagram_endpoint(
                 lambda: _DiscoverProto(found, expected, all_found),
                 local_addr=("0.0.0.0", 0),
@@ -315,10 +312,10 @@ async def async_udiscovery_discover(
         attempts = max(1, int(retries))
         total_timeout = max(0.2, float(timeout))
         step_sleep = total_timeout / attempts
+        send_list = targets if allow_bcast else resolved_unicast
         for idx in range(attempts):
             if all_found is not None and all_found.is_set():
                 break
-            send_list = targets if allow_bcast else resolved_unicast
             for target_ip in send_list:
                 try:
                     transport.sendto(_UDISC_QUERY_PACKET, (target_ip, port))
@@ -332,8 +329,6 @@ async def async_udiscovery_discover(
                     break
             else:
                 await asyncio.sleep(wait_s)
-    except asyncio.CancelledError:
-        raise
     except OSError as err:
         _LOGGER.debug("UDP 7083 discovery socket error: %s", err)
     finally:

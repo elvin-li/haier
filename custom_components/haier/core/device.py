@@ -8,6 +8,8 @@ _LOGGER = logging.getLogger(__name__)
 
 
 class HaierDevice:
+    __slots__ = ('_client', '_raw_data', '_attributes', '__weakref__')
+
     _raw_data: dict
     _attributes: List[HaierAttribute]
 
@@ -22,19 +24,19 @@ class HaierDevice:
 
     @property
     def name(self):
-        return self._raw_data['deviceName'] if 'deviceName' in self._raw_data else self.id
+        return self._raw_data.get('deviceName', self.id)
 
     @property
     def type(self):
-        return self._raw_data['deviceType'] if 'deviceType' in self._raw_data else None
+        return self._raw_data.get('deviceType')
 
     @property
     def product_code(self):
-        return self._raw_data['productCodeT'] if 'productCodeT' in self._raw_data else None
+        return self._raw_data.get('productCodeT')
 
     @property
     def product_name(self):
-        return self._raw_data['productNameT'] if 'productNameT' in self._raw_data else None
+        return self._raw_data.get('productNameT')
 
     @property
     def wifi_type(self):
@@ -45,8 +47,6 @@ class HaierDevice:
         return self._attributes
 
     async def async_init(self):
-        # 解析Attribute
-        # noinspection PyBroadException
         try:
             parser = V1SpecAttributeParser()
             attributes = await self._client.get_digital_model_from_cache(self)
@@ -58,10 +58,8 @@ class HaierDevice:
                 except:
                     _LOGGER.exception("Haier device %s attribute %s parsing error occurred", self.id, item['name'])
 
-            iter = parser.parse_global(attributes)
-            if iter:
-                for item in iter:
-                    self._attributes.append(item)
+            if global_attrs := parser.parse_global(attributes):
+                self._attributes.extend(global_attrs)
         except Exception:
             _LOGGER.exception('Haier device %s init failed', self.id)
 

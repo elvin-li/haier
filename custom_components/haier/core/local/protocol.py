@@ -132,32 +132,30 @@ def encode_uss(
 
 def decode_uss(buf: bytes | bytearray | memoryview) -> tuple[UssMessage, int]:
     """Decode one uSS message from *buf*, returning ``(message, bytes_consumed)``."""
-    own_mv = not isinstance(buf, memoryview)
-    mv = memoryview(buf) if own_mv else buf
-    try:
-        if len(mv) < _HDR_LEN:
-            raise IncompleteUssFrameError("incomplete uSS frame")
-        info_code, length, type_byte, flag, sn, _code2, session = _HDR_STRUCT.unpack_from(mv, 0)
-        if length < 0x0A or not (USS_CODE_BASE <= info_code <= USS_CODE_BASE + 0xFF):
-            raise HaierLocalProtocolError(f"invalid uSS header: code=0x{info_code:x} len={length}")
-        total = 6 + length
-        if total > MAX_USS_BUF:
-            raise HaierLocalProtocolError(f"uSS frame length {total} exceeds buffer limit")
-        if len(mv) < total:
-            raise IncompleteUssFrameError("incomplete uSS frame body")
-        msg = UssMessage(
-            info_type=info_code - USS_CODE_BASE,
-            info_code=info_code,
-            type_byte=type_byte,
-            flag=flag,
-            sn=sn,
-            session=session,
-            payload=bytes(mv[_HDR_LEN:total]),
-        )
-        return msg, total
-    finally:
-        if own_mv:
-            mv.release()
+    n = len(buf)
+    if n < _HDR_LEN:
+        raise IncompleteUssFrameError("incomplete uSS frame")
+    info_code, length, type_byte, flag, sn, _code2, session = _HDR_STRUCT.unpack_from(buf, 0)
+    if length < 0x0A or not (USS_CODE_BASE <= info_code <= USS_CODE_BASE + 0xFF):
+        raise HaierLocalProtocolError(f"invalid uSS header: code=0x{info_code:x} len={length}")
+    total = 6 + length
+    if total > MAX_USS_BUF:
+        raise HaierLocalProtocolError(f"uSS frame length {total} exceeds buffer limit")
+    if n < total:
+        raise IncompleteUssFrameError("incomplete uSS frame body")
+    payload = buf[_HDR_LEN:total]
+    if not isinstance(payload, bytes):
+        payload = bytes(payload)
+    msg = UssMessage(
+        info_type=info_code - USS_CODE_BASE,
+        info_code=info_code,
+        type_byte=type_byte,
+        flag=flag,
+        sn=sn,
+        session=session,
+        payload=payload,
+    )
+    return msg, total
 
 
 def hello_frame(device_id: str, *, sn: int = 1) -> bytes:
@@ -200,13 +198,13 @@ def uss_aes_cipher(local_key: str) -> Cipher:
     return Cipher(algorithms.AES(uss_aes_key(local_key)), modes.CBC(_ZERO_IV))
 
 
-def _aes_cbc(cipher: Cipher, data: bytes | memoryview, *, decrypt: bool) -> bytes:
+def _aes_cbc(cipher: Cipher, data: bytes | bytearray | memoryview, *, decrypt: bool) -> bytes:
     op = cipher.decryptor() if decrypt else cipher.encryptor()
     return op.update(data) + op.finalize()
 
 
 def destuff_epp(blob: bytes) -> bytes:
-    """Unescape ``FF 55 -> FF`` inside an EPP frame starting with ``FF FF``."""
+    """Unescape ``FF 55 -> FF`` after the first ``FF FF`` delimiter in *blob*."""
     at = blob.find(EPP_HEAD)
     if at < 0 or blob.find(_EPP_ESCAPE, at + 2) < 0:
         return blob
@@ -241,11 +239,11 @@ def biz_decrypt(
             pt = _aes_cbc(aes, ciphertext, decrypt=True)
         pt_mv = memoryview(pt)
         rawlen, sn = _BIZ_HDR_STRUCT.unpack_from(pt_mv, 0)
-        datalen = rawlen - 0x28
-        if not 0x28 < rawlen <= min(len(ciphertext) - 2, 0xE028) or 0x2A + datalen > len(pt):
+        if not 0x28 < rawlen <= 0xE028 or rawlen + 2 > len(pt):
             raise LocalKeyAuthError(
                 f"uSS biz decrypt bad rawlen={rawlen} (payload={len(ciphertext)}B); check localKey"
             )
+        datalen = rawlen - 0x28
         if not hmac.compare_digest(
             hashlib.md5(pt_mv[0x26 : 0x26 + datalen + 4]).digest(),
             pt_mv[6:22],
@@ -291,7 +289,7 @@ def biz_encrypt(
     pt[0x26:0x2A] = pre4b
     pt[0x2A : 0x2A + data_len] = data
     aes = cipher if cipher is not None else uss_aes_cipher(local_key)
-    return _aes_cbc(aes, memoryview(pt), decrypt=False) + nonce5
+    return _aes_cbc(aes, pt, decrypt=False) + nonce5
 
 
 def build_epp_frame(frame_type: int, cmd: bytes, data: bytes = b"") -> bytes:
@@ -310,8 +308,7 @@ def build_epp_frame(frame_type: int, cmd: bytes, data: bytes = b"") -> bytes:
     end = 12 + data_len
     if data_len:
         out[12:end] = data
-    with memoryview(out)[2:end] as body_mv:
-        checksum = sum(body_mv)
+    checksum = body_len + out[9] + cmd[0] + cmd[1] + (sum(data) if data_len else 0)
     ff_count = out.count(b"\xff", 2, end)
     if ff_count:
         checksum += 0x55 * ff_count
@@ -346,42 +343,50 @@ def read_epp_field(data: bytes, start_word: int, start_bit: int, length: int) ->
     end = 2 * high
     if low < 1 or end > len(data):
         return None
-    with memoryview(data) as mv:
-        raw = int.from_bytes(mv[2 * (low - 1) : end], "big")
+    if high == low:
+        raw = _U16_STRUCT.unpack_from(data, 2 * (low - 1))[0]
+    else:
+        raw = int.from_bytes(data[2 * (low - 1) : end], "big")
     return (raw >> (start_bit % 16)) & ((1 << length) - 1)
 
 
 def _try_parse_epp_candidate(candidate: bytes) -> tuple[int, bytes, bytes] | None:
     if not candidate.startswith(EPP_HEAD):
         return None
-    frame = destuff_epp(candidate)
+    frame = (
+        EPP_HEAD + candidate[2:].replace(_EPP_ESCAPE, b"\xff")
+        if candidate.find(_EPP_ESCAPE, 2) >= 0
+        else candidate
+    )
     if len(frame) < 13:
         return None
     declared = frame[2]
     end = 2 + declared  # index of trailing checksum byte
     if declared < 10 or end >= len(frame):
         return None
-    body = frame[2:end]
     got_cs = frame[end]
-    raw_sum = sum(body) & 0xFF
+    with memoryview(frame) as mv, mv[2:end] as body_mv:
+        raw_sum = sum(body_mv) & 0xFF
     if got_cs != raw_sum:
-        if 0xFF not in body:
-            return None
-        if got_cs != (raw_sum + 0x55 * body.count(0xFF)) & 0xFF:
+        ff_count = frame.count(0xFF, 2, end)
+        if not ff_count or got_cs != (raw_sum + 0x55 * ff_count) & 0xFF:
             return None
     return frame[9], frame[10:12], frame[12:end]
 
 
 def epp_frame_parts(blob: bytes) -> tuple[int, bytes, bytes] | None:
     """Extract and checksum-validate ``(frame_type, cmd, data)`` from a CAE/EPP payload."""
+    tried_80 = False
     if len(blob) >= 82 and blob[80:82] == EPP_HEAD:
         (op,) = _U32_STRUCT.unpack_from(blob, 0)
-        cae_len = 0
         if op == CAE_OP_REPORT:
             (cae_len,) = _U16_STRUCT.unpack_from(blob, 78)
         elif op == CAE_OP_REQUEST:
             (cae_len,) = _U32_STRUCT.unpack_from(blob, 76)
-        if op in (CAE_OP_REPORT, CAE_OP_REQUEST):
+        else:
+            cae_len = -1
+        if cae_len >= 0:
+            tried_80 = True
             if 13 <= cae_len <= len(blob) - 80:
                 parsed = _try_parse_epp_candidate(blob[80 : 80 + cae_len])
                 if parsed is not None:
@@ -396,7 +401,8 @@ def epp_frame_parts(blob: bytes) -> tuple[int, bytes, bytes] | None:
         at = blob.find(EPP_HEAD, pos)
         if at < 0:
             return None
-        parsed = _try_parse_epp_candidate(blob[at:])
-        if parsed is not None:
-            return parsed
+        if not (tried_80 and at == 80):
+            parsed = _try_parse_epp_candidate(blob[at:])
+            if parsed is not None:
+                return parsed
         pos = at + 2

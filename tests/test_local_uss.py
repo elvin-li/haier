@@ -32,10 +32,8 @@ def _load_local_package() -> tuple[Any, Any, Any, Any, Any, Any]:
         sys.modules[_PKG_NAME] = pkg
 
     mods = {}
-    for mod_name in ("protocol", "discovery", "key_client", "session", "codec", "__init__"):
-        full_name = f"{_PKG_NAME}.{mod_name}" if mod_name != "__init__" else _PKG_NAME
-        if mod_name == "__init__":
-            continue
+    for mod_name in ("protocol", "discovery", "key_client", "session", "codec"):
+        full_name = f"{_PKG_NAME}.{mod_name}"
         spec = importlib.util.spec_from_file_location(full_name, _LOCAL_DIR / f"{mod_name}.py")
         assert spec is not None and spec.loader is not None
         mod = importlib.util.module_from_spec(spec)
@@ -105,7 +103,6 @@ def test_no_homeassistant_imported_in_standalone_suite() -> None:
         "from pathlib import Path; "
         "p = Path('custom_components/haier/core/local'); "
         "pkg = types.ModuleType('_p'); pkg.__path__ = [str(p)]; sys.modules['_p'] = pkg; "
-        "[(__import__ if False else None) for _ in ()]; "
         "\nfor m in ('protocol', 'discovery', 'key_client', 'session', 'codec'):\n"
         "  s = importlib.util.spec_from_file_location(f'_p.{m}', p / f'{m}.py'); "
         "  mod = importlib.util.module_from_spec(s); sys.modules[f'_p.{m}'] = mod; s.loader.exec_module(mod)\n"
@@ -299,8 +296,6 @@ def test_udiscovery_reply_parse_edge_cases() -> None:
 
 @pytest.mark.asyncio
 async def test_udiscovery_loopback_ephemeral_port_and_discover() -> None:
-    received: list[tuple[bytes, tuple[str, int]]] = []
-
     class _Responder(asyncio.DatagramProtocol):
         def __init__(self) -> None:
             self.transport: asyncio.DatagramTransport | None = None
@@ -311,7 +306,6 @@ async def test_udiscovery_loopback_ephemeral_port_and_discover() -> None:
 
         def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
             self.count += 1
-            received.append((data, addr))
             assert self.transport is not None
             # Drop 1st packet to exercise retry, reply on 2nd from ephemeral port!
             if self.count >= 2:
@@ -459,66 +453,84 @@ async def test_fetch_china_local_key_tls_mqtt_loopback(monkeypatch: pytest.Monke
         def _mqtt_pkt(hdr: int, body: bytes) -> bytes:
             return bytes([hdr]) + key_client._mqtt_encode_len(len(body)) + body
 
-        async def handle_mqtt(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-            writers.append(writer)
-            buf = bytearray()
-            sub_sent = False
-            try:
-                while True:
-                    chunk = await reader.read(4096)
-                    if not chunk:
-                        break
-                    buf.extend(chunk)
-                    while True:
-                        pkt = key_client._decode_mqtt_packet(buf)
-                        if pkt is None:
-                            break
-                        ptype, _flags, body = pkt
-                        if ptype == 1:  # CONNECT
-                            if mode["behavior"] == "bad_connack":
-                                writer.write(b"\x20\x02\x00\x05")
-                                await writer.drain()
-                                return
-                            writer.write(b"\x20\x02\x00\x00")
-                            await writer.drain()
-                        elif ptype == 8:  # SUBSCRIBE
-                            pid = struct.unpack_from(">H", body, 0)[0]
-                            rc = 0x80 if mode["behavior"] == "bad_suback" else 0x00
-                            writer.write(_mqtt_pkt(0x90, struct.pack(">HB", pid, rc)))
-                            await writer.drain()
-                            sub_sent = True
-                        elif ptype == 3:  # PUBLISH
-                            assert sub_sent is True  # Must wait for SUBACK before PUBLISH
-                            tlen = struct.unpack_from(">H", body, 0)[0]
-                            topic = body[2 : 2 + tlen].decode("utf-8")
-                            down_topic = topic.replace("/Business/Up", "/Business/Down")
-                            if mode["behavior"] == "errno":
-                                inner = json.dumps({"errNo": -100}).encode("utf-8")
-                            else:
-                                gz = zlib.compress(
-                                    json.dumps(
-                                        {"key": _TEST_KEY, "vers": 5133, "errNo": 0}
-                                    ).encode("utf-8"),
-                                    wbits=16 + zlib.MAX_WBITS,
-                                )
-                                inner = gz
-                            outer = json.dumps(
-                                {
-                                    "type": "devLocalkey",
-                                    "data": base64.b64encode(inner).decode("ascii"),
-                                }
-                            ).encode("utf-8")
-                            # QoS 1 (hdr 0x32) with 2-byte packet ID and multi-byte remaining length (>=128)
-                            pub_body = key_client._mqtt_field(down_topic) + b"\x00\x07" + outer
-                            writer.write(_mqtt_pkt(0x32, pub_body))
-                            await writer.drain()
-                        elif ptype == 14:  # DISCONNECT
-                            return
-            finally:
-                writer.close()
+        async def _run_mqtt_server(
+            ssl_ctx: Any,
+            *,
+            use_qos1_and_gzip: bool = True,
+            vers: int = 5133,
+        ) -> tuple[asyncio.AbstractServer, int, list[asyncio.StreamWriter]]:
+            srv_writers: list[asyncio.StreamWriter] = []
 
-        server = await asyncio.start_server(handle_mqtt, "127.0.0.1", 0, ssl=srv_ctx)
-        port = server.sockets[0].getsockname()[1]
+            async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+                srv_writers.append(writer)
+                buf = bytearray()
+                sub_sent = False
+                try:
+                    while True:
+                        chunk = await reader.read(4096)
+                        if not chunk:
+                            break
+                        buf.extend(chunk)
+                        while True:
+                            pkt = key_client._decode_mqtt_packet(buf)
+                            if pkt is None:
+                                break
+                            ptype, _flags, body = pkt
+                            if ptype == 1:  # CONNECT
+                                if mode["behavior"] == "bad_connack":
+                                    writer.write(b"\x20\x02\x00\x05")
+                                    await writer.drain()
+                                    return
+                                writer.write(b"\x20\x02\x00\x00")
+                                await writer.drain()
+                            elif ptype == 8:  # SUBSCRIBE
+                                pid = struct.unpack_from(">H", body, 0)[0]
+                                rc = 0x80 if mode["behavior"] == "bad_suback" else 0x00
+                                writer.write(_mqtt_pkt(0x90, struct.pack(">HB", pid, rc)))
+                                await writer.drain()
+                                sub_sent = True
+                            elif ptype == 3:  # PUBLISH
+                                assert sub_sent is True
+                                tlen = struct.unpack_from(">H", body, 0)[0]
+                                topic = body[2 : 2 + tlen].decode("utf-8")
+                                down_topic = (
+                                    topic.replace("/Business/Up", "/Business/Down")
+                                    if "/Business/Up" in topic
+                                    else topic.replace("/Up", "/Down")
+                                )
+                                if mode["behavior"] == "errno":
+                                    inner = json.dumps({"errNo": -100}).encode("utf-8")
+                                else:
+                                    raw_inner = json.dumps(
+                                        {"key": _TEST_KEY, "vers": vers, "errNo": 0}
+                                    ).encode("utf-8")
+                                    inner = (
+                                        zlib.compress(raw_inner, wbits=16 + zlib.MAX_WBITS)
+                                        if use_qos1_and_gzip
+                                        else raw_inner
+                                    )
+                                outer = json.dumps(
+                                    {
+                                        "type": "devLocalkey",
+                                        "data": base64.b64encode(inner).decode("ascii"),
+                                    }
+                                ).encode("utf-8")
+                                if use_qos1_and_gzip:
+                                    pub_body = key_client._mqtt_field(down_topic) + b"\x00\x07" + outer
+                                    writer.write(_mqtt_pkt(0x32, pub_body))
+                                else:
+                                    pub_body = key_client._mqtt_field(down_topic) + outer
+                                    writer.write(_mqtt_pkt(0x30, pub_body))
+                                await writer.drain()
+                            elif ptype == 14:  # DISCONNECT
+                                return
+                finally:
+                    writer.close()
+
+            srv = await asyncio.start_server(handle, "127.0.0.1", 0, ssl=ssl_ctx)
+            return srv, srv.sockets[0].getsockname()[1], srv_writers
+
+        server, port, writers = await _run_mqtt_server(srv_ctx, use_qos1_and_gzip=True, vers=5133)
         try:
             key, vers = await key_client.fetch_china_local_key(
                 "tok-1",
@@ -558,57 +570,15 @@ async def test_fetch_china_local_key_tls_mqtt_loopback(monkeypatch: pytest.Monke
             server.close()
             await server.wait_closed()
 
-    # Legacy CN-only cert (no SAN, matching gw.haier.net) succeeds via _verify_gateway_peer_hostname
+    # CN-only cert (no SAN, matching gw.haier.net) succeeds via _verify_gateway_peer_hostname
     with tempfile.TemporaryDirectory() as tmp_cn:
         cn_srv_ctx, cn_cli_ctx = _create_ephemeral_tls_pair(
             Path(tmp_cn), cn="gw.haier.net", with_san=False
         )
-        cn_writers: list[asyncio.StreamWriter] = []
-
-        async def handle_cn_mqtt(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-            cn_writers.append(writer)
-            buf = bytearray()
-            sub_sent = False
-            try:
-                while True:
-                    chunk = await reader.read(4096)
-                    if not chunk:
-                        break
-                    buf.extend(chunk)
-                    while True:
-                        decoded = key_client._decode_mqtt_packet(buf)
-                        if decoded is None:
-                            break
-                        ptype, _flags, pkt = decoded
-                        if ptype == 1:
-                            writer.write(b"\x20\x02\x00\x00")
-                            await writer.drain()
-                        elif ptype == 8:
-                            writer.write(b"\x90\x03\x00\x01\x00")
-                            await writer.drain()
-                        elif ptype == 3 and not sub_sent:
-                            sub_sent = True
-                            tlen = struct.unpack_from(">H", pkt, 0)[0]
-                            up_topic = pkt[2 : 2 + tlen].decode("utf-8")
-                            down_topic = up_topic.replace("/Up", "/Down")
-                            outer = json.dumps(
-                                {
-                                    "type": "devLocalkey",
-                                    "data": base64.b64encode(
-                                        json.dumps({"key": _TEST_KEY, "vers": 5134, "errNo": 0}).encode("utf-8")
-                                    ).decode("ascii"),
-                                }
-                            ).encode("utf-8")
-                            pub_body = key_client._mqtt_field(down_topic) + outer
-                            writer.write(b"\x30" + key_client._mqtt_encode_len(len(pub_body)) + pub_body)
-                            await writer.drain()
-                        elif ptype == 14:
-                            return
-            finally:
-                writer.close()
-
-        cn_server = await asyncio.start_server(handle_cn_mqtt, "127.0.0.1", 0, ssl=cn_srv_ctx)
-        cn_port = cn_server.sockets[0].getsockname()[1]
+        mode["behavior"] = "plain"
+        cn_server, cn_port, cn_writers = await _run_mqtt_server(
+            cn_srv_ctx, use_qos1_and_gzip=False, vers=5134
+        )
         try:
             key, vers = await key_client.fetch_china_local_key(
                 "tok-1",
@@ -722,6 +692,7 @@ async def _start_mock_uss_server(*, auto_push: bool = True, drip_bytes: int = 0)
         "key_version": 5132,
         "writers": [],
         "errors": [],
+        "notify": asyncio.Event(),
     }
     sess_id = 5150
     biz_sn = 300
@@ -738,6 +709,7 @@ async def _start_mock_uss_server(*, auto_push: bool = True, drip_bytes: int = 0)
 
     async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         state["connections"] += 1
+        state["notify"].set()
         state["writers"].append(writer)
         buf = bytearray()
         speak = protocol.TYPE_BYTE_V2
@@ -808,6 +780,7 @@ async def _start_mock_uss_server(*, auto_push: bool = True, drip_bytes: int = 0)
                         _ft, cmd, data = parts
                         if cmd == protocol.EPP_CMD_GET_ALL:
                             state["queries_4d01"] += 1
+                            state["notify"].set()
                             rsp_ct = protocol.biz_encrypt(
                                 1, _status_blob(0x02, bytes(words)), state["key"]
                             )
@@ -971,11 +944,45 @@ async def test_persistent_session_partial_reads_passive_ack_and_refusal() -> Non
     assert all(up is True for up, _ in states)
 
 
+async def _wait_for_condition(
+    predicate: Any,
+    *events: asyncio.Event,
+    timeout: float = 2.5,
+) -> None:
+    """Wait until predicate() becomes True using event notifications instead of sleep polling."""
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AssertionError("Timed out waiting for condition")
+        for ev in events:
+            ev.clear()
+        if predicate():
+            return
+        waiters = [asyncio.create_task(ev.wait()) for ev in events]
+        try:
+            done, pending = await asyncio.wait(
+                waiters, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
+            )
+            for p in pending:
+                p.cancel()
+        except Exception:
+            for w in waiters:
+                w.cancel()
+            raise
+
+
 @pytest.mark.asyncio
 async def test_persistent_session_active_4d01_and_keepalive_reconnect() -> None:
     codec = codec_mod.Lhpa200LocalCodec()
     server, port, state, _words = await _start_mock_uss_server(auto_push=False)
     states: list[tuple[bool, Exception | None]] = []
+    state_ev = asyncio.Event()
+
+    def _on_state(up: bool, err: Exception | None) -> None:
+        states.append((up, err))
+        state_ev.set()
+
     sess = session_mod.HaierUssSession(
         "127.0.0.1",
         "AABBCCDDEEFF",
@@ -986,7 +993,7 @@ async def test_persistent_session_active_4d01_and_keepalive_reconnect() -> None:
         keepalive_s=0.15,
         passive_wait_s=0.04,
         transient_retry_s=0.03,
-        on_state=lambda up, err: states.append((up, err)),
+        on_state=_on_state,
     )
     try:
         sess.start()
@@ -995,20 +1002,19 @@ async def test_persistent_session_active_4d01_and_keepalive_reconnect() -> None:
         assert state["queries_4d01"] >= 1
 
         # Wait for at least one periodic keepalive 4D01 cycle
-        deadline = time.monotonic() + 1.5
-        while state["queries_4d01"] < 2 and time.monotonic() < deadline:
-            await asyncio.sleep(0.02)
+        await _wait_for_condition(lambda: state["queries_4d01"] >= 2, state["notify"], timeout=1.5)
         assert state["queries_4d01"] >= 2
 
         # Single transient server drop reconnects silently WITHOUT emitting False
         for w in list(state["writers"]):
             if not w.is_closing():
                 w.close()
-        deadline = time.monotonic() + 2.5
-        while state["connections"] < 2 and time.monotonic() < deadline:
-            await asyncio.sleep(0.02)
-        while not sess.connected and time.monotonic() < deadline:
-            await asyncio.sleep(0.02)
+        await _wait_for_condition(
+            lambda: state["connections"] >= 2 and sess.connected,
+            state["notify"],
+            state_ev,
+            timeout=2.5,
+        )
         assert state["connections"] >= 2
         assert sess.connected
         assert all(up is True for up, _ in states)
@@ -1018,11 +1024,12 @@ async def test_persistent_session_active_4d01_and_keepalive_reconnect() -> None:
             for w in list(state["writers"]):
                 if not w.is_closing():
                     w.close()
-            deadline = time.monotonic() + 2.5
-            while (
-                state["connections"] < target_conns or not sess.connected
-            ) and time.monotonic() < deadline:
-                await asyncio.sleep(0.02)
+            await _wait_for_condition(
+                lambda tc=target_conns: state["connections"] >= tc and sess.connected,
+                state["notify"],
+                state_ev,
+                timeout=2.5,
+            )
         assert any(up is False for up, _ in states)
     finally:
         await sess.stop()
@@ -1168,9 +1175,7 @@ async def test_resource_efficiency_slots_cipher_fast_discovery_and_keepalive_hb(
     try:
         sess2.start()
         await sess2.wait_ready(timeout=2.0)
-        deadline = time.monotonic() + 1.5
-        while state["queries_4d01"] < 3 and time.monotonic() < deadline:
-            await asyncio.sleep(0.02)
+        await _wait_for_condition(lambda: state["queries_4d01"] >= 3, state["notify"], timeout=1.5)
         assert state["queries_4d01"] >= 3
         assert state["heartbeats"] == 0
     finally:

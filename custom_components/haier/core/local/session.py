@@ -20,12 +20,10 @@ from .protocol import (
     EPP_FRAME_TYPE_CTRL,
     EPP_FRAME_TYPE_REFUSED,
     EPP_FRAME_TYPE_REPORT,
-    EPP_FRAME_TYPE_RESP,
     FLAG_BIZ_ENCRYPTED,
     INFO_BIZ,
     INFO_HEARTBEAT,
     INFO_HEARTBEAT_RESP,
-    INFO_HELLO,
     INFO_HELLO_DONE,
     INFO_HELLO_DONE_RESP,
     INFO_HELLO_RESP,
@@ -490,16 +488,17 @@ class HaierUssSession:
                 if not self._cmd_lock.locked():
                     ran_4d01 = True
                     ok_4d01 = await self._query_4d01()
-                stale = (self._clock() - self._last_rx_at) > (self.keepalive_s + max(self.timeout, 6.0))
+                if (self._clock() - self._last_rx_at) > (self.keepalive_s + max(self.timeout, 6.0)):
+                    await self._close_writer()
+                    break
                 need_hb = (
                     (not ok_4d01)
                     or (not ran_4d01)
                     or (self._on_rtt is not None)
                     or (ka_tick % 5 == 0)
-                    or stale
                 )
                 hb_rtt = await self.probe_heartbeat(timeout_s=min(self.timeout, 1.5)) if need_hb else 1.0
-                if (not ok_4d01 and hb_rtt is None) or stale:
+                if not ok_4d01 and hb_rtt is None:
                     await self._close_writer()
                     break
                 elapsed = max(0.0, self._clock() - cycle_t0)
@@ -529,7 +528,8 @@ class HaierUssSession:
                 if msg.info_type != INFO_BIZ or len(msg.payload) < 48:
                     continue
                 _, body = biz_decrypt(msg.payload, self._local_key, cipher=cipher)
-                self._notify_biz_waiters()
+                if self._biz_waiters:
+                    self._notify_biz_waiters()
                 parts = epp_frame_parts(body)
                 if parts is not None and parts[0] == EPP_FRAME_TYPE_REFUSED:
                     if self._cmd_fut is not None and not self._cmd_fut.done():
@@ -556,7 +556,7 @@ class HaierUssSession:
                         self._cmd_fut is not None
                         and not self._cmd_fut.done()
                         and ft != EPP_FRAME_TYPE_REPORT
-                        and (ft == EPP_FRAME_TYPE_RESP or ft != 0)
+                        and ft != 0
                     )
                     if self._on_status is not None and not self._stopped:
                         with contextlib.suppress(Exception):

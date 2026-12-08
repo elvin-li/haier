@@ -138,22 +138,8 @@ class Lhpa200LocalCodec(LocalDeviceCodec):
         if attr_name == "runningMode":
             if isinstance(value, bool):
                 raise HaierLocalProtocolError(f"unsupported runningMode: {value!r}")
-            if isinstance(value, str):
-                norm_mode = value.strip().lower()
-                if norm_mode in MODE_NAME_TO_EPP:
-                    code = MODE_NAME_TO_EPP[norm_mode]
-                else:
-                    try:
-                        num_f = float(norm_mode)
-                    except ValueError as err:
-                        raise HaierLocalProtocolError(f"unsupported runningMode: {value!r}") from err
-                    if not math.isfinite(num_f) or not num_f.is_integer():
-                        raise HaierLocalProtocolError(f"unsupported runningMode: {value!r}")
-                    mode_idx = int(num_f)
-                    if not (1 <= mode_idx <= 15):
-                        raise HaierLocalProtocolError(f"runningMode out of range (1..15): {value!r}")
-                    code = mode_idx - 1
-            else:
+            code = MODE_NAME_TO_EPP.get(value.strip().lower()) if isinstance(value, str) else None
+            if code is None:
                 try:
                     num_f = float(value)
                 except (TypeError, ValueError) as err:

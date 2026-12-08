@@ -9,7 +9,7 @@
             "oauth_token_error": "OAuth 授权处理失败",
             "oauth_redirect_mismatch": "网页登录不可用：海尔只接受回调地址 {required}，而根据当前 Home Assistant 的访问地址推导出的回调是 {current}。请把「设置 → 系统 → 网络」中的 external_url 配置为与之匹配的地址后重试，或改用账号密码登录。",
             "reauth_successful": "重新认证成功。",
-            "already_configured": "该账号已配置。若要重新授权，请先在「设置 → 设备与服务」中删除原有的 Haier 集成。",
+            "already_configured": "该账号已配置。若要重新授权，请先在「设置 → 设备与服务」中删除现有的 Haier 集成。",
             "oauth_unsupported_ha_version": "当前 Home Assistant 版本没有提供网页授权所需的内部函数，请改用账号密码或手动填写 Token 登录。"
         },
         "step": {
@@ -105,7 +105,7 @@
                 "title": "设备筛选",
                 "description": "筛选方式为Exclude时，设备列表中已勾选的设备将不会接入；筛选方式为Include时则只接入设备列表中已勾选的设备",
                 "data": {
-                    "filter_method": "筛选方式",
+                    "filter_type": "筛选方式",
                     "target_devices": "设备列表"
                 }
             },

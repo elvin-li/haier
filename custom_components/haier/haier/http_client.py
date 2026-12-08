@@ -8,7 +8,6 @@
 """
 
 import logging
-import time
 from typing import Any
 
 from homeassistant.core import HomeAssistant
@@ -17,10 +16,9 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from ..const import (
     API_ENDPOINT_MAP,
     API_HOSTS_MAP,
-    APP_ID,
-    APP_VERSION,
     DEFAULT_LANGUAGE,
 )
+from .utils import build_ha_gateway_headers
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -62,20 +60,10 @@ async def async_get_account_info(
     :return: 响应里的 ``data``，至少包含 ``userId``
     :raises HaierAPIError: 接口返回非 ``00000`` 的 ``retCode``
     """
-    url = "https://{}{}".format(
-        API_HOSTS_MAP[region], API_ENDPOINT_MAP["account_info"]
+    url = f"https://{API_HOSTS_MAP[region]}{API_ENDPOINT_MAP['account_info']}"
+    headers = build_ha_gateway_headers(
+        ag_client_id, language=language, access_token=access_token
     )
-    headers = {
-        "Connection": "keep-alive",
-        "Content-Type": "application/json;charset=utf-8",
-        "appId": APP_ID,
-        "appVersion": APP_VERSION,
-        "clientId": ag_client_id,
-        "accessToken": access_token,
-        "Accept-Language": language,
-        "timestamp": str(int(time.time() * 1000)),
-        "User-Agent": "Apache-HttpClient/4.5.14 (Java/1.8.0_442)",
-    }
 
     session = async_get_clientsession(hass)
     async with session.get(url, headers=headers) as resp:

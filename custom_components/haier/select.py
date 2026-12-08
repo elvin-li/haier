@@ -1,26 +1,15 @@
 import logging
 
 from homeassistant.components.select import SelectEntity
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
-from homeassistant.core import HomeAssistant
 
-from . import async_register_entity
+from . import make_platform_setup
 from .core.attribute import HaierAttribute
 from .core.device import HaierDevice
 from .entity import HaierAbstractEntity
 
 _LOGGER = logging.getLogger(__name__)
-
-
-async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities) -> None:
-    await async_register_entity(
-        hass,
-        entry,
-        async_add_entities,
-        Platform.SELECT,
-        lambda device, attribute: HaierSelect(device, attribute)
-    )
+_MISSING = object()
 
 
 class HaierSelect(HaierAbstractEntity, SelectEntity):
@@ -28,25 +17,32 @@ class HaierSelect(HaierAbstractEntity, SelectEntity):
     def __init__(self, device: HaierDevice, attribute: HaierAttribute):
         super().__init__(device, attribute)
 
-        if 'value_comparison_table' not in attribute.ext.keys():
+        table = attribute.ext.get('value_comparison_table')
+        if table is None:
             raise ValueError('value_comparison_table must exist')
+        self._comparison_table = table
 
     def _update_value(self):
-        data_key = self._attribute.ext.get('data_key', self._attribute.key)
-        self._attr_current_option = self._get_value_from_comparison_table(self._attributes_data[data_key])
+        self._attr_current_option = self._get_value_from_comparison_table(self._attributes_data[self._data_key])
 
     def select_option(self, option: str) -> None:
-        data_key = self._attribute.ext.get('data_key', self._attribute.key)
         self._send_command({
-            data_key: self._get_value_from_comparison_table(option)
+            self._data_key: self._get_value_from_comparison_table(option)
         })
 
     def _get_value_from_comparison_table(self, value):
-        value_comparison_table = self._attribute.ext.get('value_comparison_table', {})
-        if str(value) not in value_comparison_table:
-            _LOGGER.warning('Device [{}] attribute [{}] value [{}] not recognizable'.format(
-                self._device.id, self._attribute.key, value
-            ))
+        key = str(value)
+        mapped = self._comparison_table.get(key, _MISSING)
+        if mapped is _MISSING:
+            _LOGGER.warning(
+                'Device [%s] attribute [%s] value [%s] not recognizable',
+                self._device_id,
+                self._attribute.key,
+                value,
+            )
             return value
 
-        return value_comparison_table.get(str(value))
+        return mapped
+
+
+async_setup_entry = make_platform_setup(Platform.SELECT, HaierSelect)
